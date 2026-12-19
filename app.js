@@ -1305,7 +1305,7 @@ async function rebuildCustomers() {
 
 /* ---------- Boot ---------- */
 async function boot() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
   const ret = handleAuthReturn();
   if (!configured()) return showLogin();
   if (ret && ret.error) {
