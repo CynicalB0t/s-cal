@@ -74,11 +74,14 @@ body.grouped-bg .nav { background: rgba(242,242,247,.94); }
 .mday.empty { border-top-color: transparent; }
 .mday .n { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 50%; font-size: 19px; }
 .mday.today .n { color: var(--red); font-weight: 600; }
-.mday.sel .n { background: var(--ink); color: #fff; font-weight: 600; }
-.mday.sel.today .n { background: var(--red); color: #fff; }
+.mday { gap: 2px; padding: 4px 2px 0; border-radius: 0; }
+.mday.sel { box-shadow: inset 0 0 0 2px var(--red); border-radius: 10px; }
+.mday.today .n { background: var(--red); color: #fff; }
+.cnt { font-size: 10px; line-height: 1.25; color: var(--muted); white-space: nowrap; font-weight: 500; }
+.cnt.cust { color: var(--pink); font-weight: 600; }
 .dots { display: flex; gap: 3px; height: 6px; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; display: block; }
-.list-day-head { padding: 14px 16px 6px; font-weight: 600; border-top: .5px solid var(--sep); background: #fff; position: sticky; top: calc(var(--nav-h) + var(--safe-t) + 74px); }
+.list-day-head { display: flex; flex-direction: column; gap: 2px; padding: 12px 16px 8px; font-weight: 600; border-top: .5px solid var(--sep); background: #fff; position: sticky; top: calc(var(--nav-h) + var(--safe-t) + 74px); }
 
 /* List rows */
 .list-rows { padding: 0 0 8px; }
@@ -241,3 +244,23 @@ table.t td.r, table.t th.r { text-align: right; }
 .spinner { width: 24px; height: 24px; border: 2.5px solid var(--sep-light); border-top-color: var(--muted); border-radius: 50%; animation: spin .8s linear infinite; margin: 28px auto; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .group > input + input, .group > textarea + input, .group > input + textarea { background: linear-gradient(var(--sep), var(--sep)) 16px 0 / 100% .5px no-repeat, var(--card); }
+
+.hint-line { text-align: center; color: var(--muted); font-size: 12px; padding: 14px 16px 4px; }
+.mday .n { width: 30px; height: 30px; font-size: 18px; }
+
+/* Schedule (list) view */
+.sched { padding-bottom: 10px; }
+.smonth { font-size: 22px; font-weight: 700; padding: 18px 16px 8px; position: sticky; top: calc(var(--nav-h) + var(--safe-t)); background: rgba(255,255,255,.96); z-index: 4; }
+.sday { display: flex; gap: 10px; padding: 6px 12px 6px 8px; }
+.sdate { width: 46px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; padding-top: 4px; }
+.sdow { font-size: 12px; color: var(--muted); font-weight: 500; }
+.snum { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; border-radius: 50%; font-size: 21px; }
+.sday.today .sdow { color: var(--red); }
+.sday.today .snum { background: var(--red); color: #fff; font-weight: 600; }
+.sevs { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+.scard { display: flex; flex-direction: column; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--c) 16%, white); border-left: 4px solid var(--c); }
+.scard b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: color-mix(in srgb, var(--c) 55%, black); }
+.scard span { font-size: 13px; color: color-mix(in srgb, var(--c) 45%, #333); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.snone { color: var(--muted); font-size: 14px; padding: 10px 0; border-bottom: 1px solid var(--red); }
+.snone.pad { padding: 4px 16px 10px; border: 0; }
+.sched-more { display: block; margin: 10px auto; color: var(--red); padding: 10px 16px; font-weight: 500; }

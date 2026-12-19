@@ -312,7 +312,7 @@ const longDate = (d) => `${DAYS[d.getDay()]}, ${d.getDate()} ${MONTHS[d.getMonth
 /* ---------- shell ---------- */
 let tab = 'calendar';
 let calView = 'month';                     // year | month | day
-let listMode = store.get('listMode', false);
+let prevCalView = 'month';
 let selDate = midnight(new Date());
 let viewMonth = new Date(selDate.getFullYear(), selDate.getMonth(), 1);
 let viewYear = selDate.getFullYear();
@@ -342,6 +342,7 @@ function goToday() {
   viewMonth = new Date(selDate.getFullYear(), selDate.getMonth(), 1);
   viewYear = selDate.getFullYear();
   if (calView === 'year') calView = 'month';
+  if (calView === 'schedule') { schedScrolled = false; schedFrom = null; schedMonths = 3; }
   dayScrolled = null;
   render();
 }
@@ -352,7 +353,11 @@ const backBtn = (label, id) => `<button class="nav-back" id="${id}">${IC.chev}<s
 const iconBtn = (icon, id, on) => `<button class="nav-icon${on ? ' on' : ''}" id="${id}" aria-label="${icon}">${IC[icon]}</button>`;
 function bindNavAdd(opts) {
   const b = $('#nav-add'); if (b) b.onclick = () => openAddMenu(opts ? opts() : {});
-  const l = $('#nav-list'); if (l) l.onclick = () => { listMode = !listMode; store.set('listMode', listMode); render(); };
+  const l = $('#nav-list'); if (l) l.onclick = () => {
+    if (calView === 'schedule') calView = prevCalView || 'month';
+    else { prevCalView = calView; calView = 'schedule'; schedScrolled = false; schedFrom = null; schedMonths = 3; }
+    window.scrollTo(0, 0); render();
+  };
 }
 function onSwipe(el, cb) {
   let x0, y0, t0;
@@ -431,12 +436,13 @@ function byDayMap(evs) {
 function renderCalendar() {
   if (calView === 'year') return renderYear();
   if (calView === 'month') return renderMonth();
+  if (calView === 'schedule') return renderSchedule();
   return renderDay();
 }
 
 function renderYear() {
   const y = viewYear, today = new Date();
-  setNav('', iconBtn('plus', 'nav-add'));
+  setNav('', iconBtn('list', 'nav-list') + iconBtn('plus', 'nav-add'));
   bindNavAdd();
   const mini = (m) => {
     const first = new Date(y, m, 1), n = new Date(y, m + 1, 0).getDate();
@@ -455,12 +461,22 @@ function renderYear() {
   onSwipe($('#view .cal-page'), (dir) => { if (dir === 'left' || dir === 'up') viewYear++; else viewYear--; renderYear(); });
 }
 
+function dayCounts(list) {
+  const evN = list.length;
+  const cust = new Set(list.filter((e) => e.work).map((e) => custKey(e.work.customer) || e.id)).size;
+  return { evN, cust };
+}
+
 async function renderMonth() {
   const seq = ++renderSeq;
   const y = viewMonth.getFullYear(), m = viewMonth.getMonth();
-  setNav(backBtn(String(y), 'nav-year'), iconBtn('list', 'nav-list', listMode) + iconBtn('plus', 'nav-add'));
+  setNav(backBtn(String(y), 'nav-year'), iconBtn('list', 'nav-list') + iconBtn('plus', 'nav-add'));
   $('#nav-year').onclick = () => { viewYear = y; calView = 'year'; render(); };
   bindNavAdd(() => ({ date: ymd(selDate) }));
+  if (selDate.getMonth() !== m || selDate.getFullYear() !== y) {
+    const now = new Date();
+    selDate = (now.getFullYear() === y && now.getMonth() === m) ? midnight(now) : new Date(y, m, 1);
+  }
   const cached = monthCache.get(`${y}-${m}`);
   draw(cached || [], !cached);
   if (!cached) {
@@ -470,25 +486,31 @@ async function renderMonth() {
   function draw(evs, loading) {
     const map = byDayMap(evs), today = ymd(new Date()), first = new Date(y, m, 1), n = new Date(y, m + 1, 0).getDate();
     const cur = y === new Date().getFullYear() && m === new Date().getMonth();
-    if (listMode && (selDate.getMonth() !== m || selDate.getFullYear() !== y)) selDate = cur ? midnight(new Date()) : first;
+    const sel = ymd(selDate);
     let cells = '';
     for (let i = 0; i < first.getDay(); i++) cells += '<div class="mday empty"></div>';
     for (let d = 1; d <= n; d++) {
       const k = ymd(new Date(y, m, d)), list = map[k] || [];
-      const dots = list.slice(0, 3).map((ev) => `<i style="background:${esc(evColor(ev))}"></i>`).join('');
-      cells += `<button class="mday${k === today ? ' today' : ''}${listMode && k === ymd(selDate) ? ' sel' : ''}" data-d="${k}">
-        <span class="n">${d}</span><span class="dots">${dots}</span></button>`;
+      const { evN, cust } = dayCounts(list);
+      const counts = evN ? `<span class="cnt">${evN} event${evN === 1 ? '' : 's'}</span>${cust ? `<span class="cnt cust">${cust} cust</span>` : ''}` : '';
+      cells += `<button class="mday${k === today ? ' today' : ''}${k === sel ? ' sel' : ''}" data-d="${k}">
+        <span class="n">${d}</span>${counts}</button>`;
     }
-    const dayEvs = map[ymd(selDate)] || [];
+    const dayEvs = map[sel] || [];
+    const { evN, cust } = dayCounts(dayEvs);
+    const income = dayEvs.filter((e) => e.work).reduce((a, e) => a + workTotals(e.work).total, 0);
     $('#view').innerHTML = `<div class="cal-page">
       <div class="month-sticky"><div class="large-title${cur ? ' red' : ''}">${MONTHS[m]}</div>
       <div class="dow-row">${DOW1.map((d, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${d}</span>`).join('')}</div></div>
       <div class="month-grid" id="mgrid">${cells}</div>
-      ${listMode ? `<div class="list-day-head">${longDate(selDate)}</div>${loading ? '<div class="spinner"></div>' : listRows(dayEvs)}` : (loading ? '<div class="spinner"></div>' : '')}
+      <div class="list-day-head"><span>${longDate(selDate)}</span>
+        <span class="muted small">${evN ? `${evN} event${evN === 1 ? '' : 's'}` : ''}${cust ? ` · ${cust} customer${cust === 1 ? '' : 's'}` : ''}${income ? ` · ${money(income)}` : ''}</span></div>
+      ${loading ? '<div class="spinner"></div>' : listRows(dayEvs)}
+      <div class="hint-line">Tap a selected day again to open it</div>
       </div>`;
     $$('.mday[data-d]').forEach((b) => b.onclick = () => {
-      selDate = parseYmd(b.dataset.d);
-      if (listMode) draw(evs, loading); else { calView = 'day'; dayScrolled = null; window.scrollTo(0, 0); render(); }
+      if (b.dataset.d === ymd(selDate)) { calView = 'day'; dayScrolled = null; window.scrollTo(0, 0); render(); return; }
+      selDate = parseYmd(b.dataset.d); draw(evs, loading);
     });
     bindListRows($('#view'), dayEvs);
     onSwipe($('#mgrid'), (dir) => {
@@ -511,11 +533,69 @@ function listRows(evs) {
 }
 function bindListRows(root, evs) { $$('.lrow[data-i]', root).forEach((b) => b.onclick = () => openDetails(evs[+b.dataset.i])); }
 
+/* ---------- Schedule (Google Calendar style list) ---------- */
+let schedFrom = null, schedMonths = 3, schedScrolled = false, schedLoading = false;
+async function renderSchedule() {
+  const seq = ++renderSeq;
+  const now = new Date();
+  if (!schedFrom) schedFrom = new Date(now.getFullYear(), now.getMonth(), 1);
+  setNav('', iconBtn('list', 'nav-list', true) + iconBtn('plus', 'nav-add'));
+  bindNavAdd(() => ({ date: ymd(new Date()) }));
+  if (!$('#view .sched')) $('#view').innerHTML = '<div class="cal-page"><div class="spinner"></div></div>';
+  const months = [];
+  for (let i = 0; i < schedMonths; i++) months.push(new Date(schedFrom.getFullYear(), schedFrom.getMonth() + i, 1));
+  const lists = await Promise.all(months.map((d) => getMonthEvents(d.getFullYear(), d.getMonth())));
+  if (seq !== renderSeq || tab !== 'calendar' || calView !== 'schedule') return;
+  const today = ymd(now), all = [];
+  let html = `<div class="cal-page sched"><button class="sched-more top" id="s-earlier">Show earlier</button>`;
+  months.forEach((md, i) => {
+    const map = byDayMap(lists[i]);
+    html += `<div class="smonth">${MONTHS[md.getMonth()]} ${md.getFullYear()}</div>`;
+    const n = new Date(md.getFullYear(), md.getMonth() + 1, 0).getDate();
+    let any = false;
+    for (let d = 1; d <= n; d++) {
+      const dt = new Date(md.getFullYear(), md.getMonth(), d), k = ymd(dt), evs = map[k] || [];
+      const isToday = k === today;
+      if (!evs.length && !isToday) continue;
+      any = true;
+      const cards = evs.length ? evs.map((ev) => {
+        all.push(ev);
+        const title = ev.work ? (ev.work.customer || ev.title) : ev.title;
+        const time = ev.allDay ? 'All day' : `${fmtTime(ev.start)} – ${fmtTime(ev.end)}`;
+        const extra = ev.work ? [ev.work.services.map((s) => s.name).filter(Boolean).join(', '), money(workTotals(ev.work).total)].filter(Boolean).join(' · ') : ev.location;
+        return `<button class="scard" data-a="${all.length - 1}" style="--c:${esc(evColor(ev))}"><b>${esc(title)}</b><span>${esc(time)}${extra ? ' · ' + esc(extra) : ''}</span></button>`;
+      }).join('') : '<div class="snone">Nothing planned today</div>';
+      html += `<div class="sday${isToday ? ' today' : ''}"${isToday ? ' id="s-today"' : ''}>
+        <button class="sdate" data-d="${k}"><span class="sdow">${DAYS[dt.getDay()].slice(0, 3)}</span><span class="snum">${d}</span></button>
+        <div class="sevs">${cards}</div></div>`;
+    }
+    if (!any) html += '<div class="snone pad">No events</div>';
+  });
+  html += `<button class="sched-more" id="s-later">Show more</button></div>`;
+  const keepY = window.scrollY, prevH = document.body.scrollHeight;
+  $('#view').innerHTML = html;
+  $$('.scard').forEach((b) => b.onclick = () => openDetails(all[+b.dataset.a]));
+  $$('.sdate').forEach((b) => b.onclick = () => { selDate = parseYmd(b.dataset.d); calView = 'day'; dayScrolled = null; window.scrollTo(0, 0); render(); });
+  $('#s-later').onclick = () => { schedMonths += 2; render(); };
+  $('#s-earlier').onclick = () => {
+    schedFrom = new Date(schedFrom.getFullYear(), schedFrom.getMonth() - 2, 1); schedMonths += 2; schedKeepBottom = true; render();
+  };
+  if (!schedScrolled) {
+    schedScrolled = true;
+    const t = $('#s-today');
+    if (t) window.scrollTo(0, t.getBoundingClientRect().top + window.scrollY - 110);
+  } else if (schedKeepBottom) {
+    schedKeepBottom = false;
+    window.scrollTo(0, keepY + (document.body.scrollHeight - prevH));
+  } else window.scrollTo(0, keepY);
+}
+let schedKeepBottom = false;
+
 let dayScrolled = null;
 async function renderDay() {
   const seq = ++renderSeq;
   const d = selDate, y = d.getFullYear(), m = d.getMonth();
-  setNav(backBtn(MONTHS[m], 'nav-month'), iconBtn('list', 'nav-list', listMode) + iconBtn('plus', 'nav-add'));
+  setNav(backBtn(MONTHS[m], 'nav-month'), iconBtn('list', 'nav-list') + iconBtn('plus', 'nav-add'));
   $('#nav-month').onclick = () => { viewMonth = new Date(y, m, 1); calView = 'month'; window.scrollTo(0, 0); render(); };
   bindNavAdd(() => ({ date: ymd(selDate) }));
   const cached = monthCache.get(`${y}-${m}`);
@@ -539,14 +619,13 @@ async function renderDay() {
         <div class="week-strip" id="wstrip">${strip}</div>
         <div class="day-title">${longDate(d)}${income ? `<span class="amount">· ${money(income)}</span>` : ''}</div>
       </div>
-      <div id="day-body">${loading ? '<div class="spinner"></div>' : (listMode ? listRows(dayEvs) : dayGrid(dayEvs, d))}</div>
+      <div id="day-body">${loading ? '<div class="spinner"></div>' : dayGrid(dayEvs, d)}</div>
     </div>`;
     $$('.wday').forEach((b) => b.onclick = () => { selDate = parseYmd(b.dataset.d); dayScrolled = null; draw(evs, loading); maybeRefetch(); });
     onSwipe($('#wstrip'), (dir) => { if (dir === 'left' || dir === 'right') shiftDay(dir === 'left' ? 7 : -7); });
     onSwipe($('#day-body'), (dir) => { if (dir === 'left' || dir === 'right') shiftDay(dir === 'left' ? 1 : -1); });
-    if (listMode) bindListRows($('#day-body'), dayEvs);
-    else bindGrid(dayEvs, d);
-    if (!loading && !listMode && dayScrolled !== k) {
+    bindGrid(dayEvs, d);
+    if (!loading && dayScrolled !== k) {
       dayScrolled = k;
       const now = new Date();
       const h = k === today ? Math.max(0, now.getHours() - 1) : 8;
