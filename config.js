@@ -1,4 +1,1 @@
-// Paste the Google OAuth Client ID here (it is not a secret).
-window.APP_CONFIG = {
-  clientId: 'PASTE_CLIENT_ID_HERE.apps.googleusercontent.com'
-};
+window.APP_CONFIG = { clientId: '925685992314-mqu3f1cg89re7dupu5e0t0ivem7ccgdu.apps.googleusercontent.com' };
