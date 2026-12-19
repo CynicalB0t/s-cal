@@ -293,8 +293,8 @@ function invalidateCache() { monthCache.clear(); }
 
 
 /* ================= Apple Calendar style UI ================= */
-const CLIENT_COLOR = '#ff2d55';
-const HOUR_H = 52;
+const CLIENT_COLOR = '#c2185b';
+const HOUR_H = 68;
 const IC = {
   chev: '<svg viewBox="0 0 12 20" class="chev"><path d="M10 2L2 10l8 8"/></svg>',
   plus: '<svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>',
@@ -492,7 +492,7 @@ async function renderMonth() {
     for (let d = 1; d <= n; d++) {
       const k = ymd(new Date(y, m, d)), list = map[k] || [];
       const { evN, cust } = dayCounts(list);
-      const counts = evN ? `<span class="cnt">${evN} event${evN === 1 ? '' : 's'}</span>${cust ? `<span class="cnt cust">${cust} cust</span>` : ''}` : '';
+      const counts = evN ? `<span class="cnt">${evN}${evN >= 10 ? ' ev' : ` event${evN === 1 ? '' : 's'}`}</span>${cust ? `<span class="cnt cust">${cust} cust</span>` : ''}` : '';
       cells += `<button class="mday${k === today ? ' today' : ''}${k === sel ? ' sel' : ''}" data-d="${k}">
         <span class="n">${d}</span>${counts}</button>`;
     }
@@ -659,7 +659,7 @@ function dayGrid(evs, d) {
   for (let h = 0; h < 24; h++) hours += `<div class="hr" style="top:${h * HOUR_H}px"><span>${pad(h)}:00</span></div>`;
   const blocks = items.map((it) => {
     const top = (it.s - ds) / 3600000 * HOUR_H, h = Math.max(22, (it.e - it.s) / 3600000 * HOUR_H - 2);
-    const ev = it.ev, c = evColor(ev), short = h < 40;
+    const ev = it.ev, c = evColor(ev), short = h < 48;
     const title = ev.work ? (ev.work.customer || ev.title) : ev.title;
     const extra = ev.work ? money(workTotals(ev.work).total) : (ev.location || '');
     return `<button class="tev${short ? ' short' : ''}" data-i="${it.idx}" style="top:${top}px;height:${h}px;left:calc(${it.col} * (100% / ${it.cols}));width:calc(100% / ${it.cols} - 2px);--c:${esc(c)}">

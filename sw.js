@@ -1,4 +1,4 @@
-const VERSION = 's-cal-v4';
+const VERSION = 's-cal-v5';
 const SHELL = ['./', './index.html', './app.js', './styles.css', './config.js',
   './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
