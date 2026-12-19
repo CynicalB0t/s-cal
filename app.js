@@ -376,9 +376,10 @@ function onSwipe(el, cb) {
   el.addEventListener('touchend', (e) => {
     if (x0 == null) return;
     const t = e.changedTouches[0], dx = t.clientX - x0, dy = t.clientY - y0; x0 = null;
-    if (Date.now() - t0 > 700) return;
-    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.4) cb(dx < 0 ? 'left' : 'right');
-    else if (Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx) * 1.4) cb(dy < 0 ? 'up' : 'down');
+    if (Date.now() - t0 > 800) return;
+    // Only a clear, deliberate sideways swipe changes the date (never while scrolling up/down)
+    const need = Math.max(110, window.innerWidth * 0.3);
+    if (Math.abs(dx) > need && Math.abs(dy) < 45 && Math.abs(dx) > Math.abs(dy) * 3) cb(dx < 0 ? 'left' : 'right');
   }, { passive: true });
 }
 function openMenu(items, title) {
