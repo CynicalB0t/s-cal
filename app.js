@@ -306,7 +306,18 @@ const IC = {
 const DOW1 = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const midnight = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-const evColor = (ev) => (ev.work ? CLIENT_COLOR : calById(ev.calId).color);
+const GCOLORS = { 1: ['Lavender', '#7986cb'], 2: ['Sage', '#33b679'], 3: ['Grape', '#8e24aa'], 4: ['Flamingo', '#e67c73'],
+  5: ['Banana', '#f6bf26'], 6: ['Tangerine', '#f4511e'], 7: ['Peacock', '#039be5'], 8: ['Graphite', '#616161'],
+  9: ['Blueberry', '#3f51b5'], 10: ['Basil', '#0b8043'], 11: ['Tomato', '#d50000'] };
+// The colour the person chose for this event ('' = default)
+function chosenColor(ev) {
+  const raw = ev.raw || {}, priv = (raw.extendedProperties && raw.extendedProperties.private) || {};
+  if (priv.gbCol && GCOLORS[priv.gbCol]) return priv.gbCol;
+  if (raw.colorId && GCOLORS[raw.colorId] && !(ev.work && raw.colorId === WORK_COLOR)) return raw.colorId;
+  return '';
+}
+const defaultColor = (ev) => (ev.work ? CLIENT_COLOR : calById(ev.calId).color);
+const evColor = (ev) => { const c = chosenColor(ev); return c ? GCOLORS[c][1] : defaultColor(ev); };
 const longDate = (d) => `${DAYS[d.getDay()]}, ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 
 /* ---------- shell ---------- */
@@ -758,7 +769,7 @@ function blankForm(opts = {}) {
     endTime: `${pad(Math.floor(endM / 60))}:${pad(endM % 60)}`,
     location: '', notes: '', reminder: S.reminder, calId: workCalId(),
     customer: opts.customer || '', phone: opts.phone || '',
-    services: opts.work ? [{ name: '', price: '' }] : [], products: [], payment: ''
+    services: opts.work ? [{ name: '', price: '' }] : [], products: [], payment: '', color: ''
   };
 }
 function formFromEvent(ev) {
@@ -771,7 +782,7 @@ function formFromEvent(ev) {
     location: ev.location, notes: ev.notes, reminder: ev.reminder, calId: ev.calId,
     customer: w ? w.customer : '', phone: w ? w.phone : '',
     services: w ? w.services.map((s) => ({ ...s })) : [], products: w ? w.products.map((p) => ({ ...p })) : [],
-    payment: w ? w.payment : ''
+    payment: w ? w.payment : '', color: chosenColor(ev)
   };
 }
 const autoTitle = (customer) => `Facial – ${customer}`.trim();
@@ -826,6 +837,11 @@ function drawEditor() {
         ${!ev && !f.work && writable.length > 1 ? `<div class="row"><span>Calendar</span><select class="row-select" id="f-cal">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === f.calId ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>` : ''}
         <div class="row"><span>Alert</span><select class="row-select" id="f-rem">${remOpts}</select></div>
       </div>
+      <div class="group-label">COLOUR</div>
+      <div class="group"><div class="swatches" id="f-color">
+        <button class="sw def${!f.color ? ' on' : ''}" data-c="" style="--c:${f.work ? CLIENT_COLOR : esc(calById(f.calId).color)}" aria-label="Default"><span>Default</span></button>
+        ${Object.entries(GCOLORS).map(([id, [nm, hex]]) => `<button class="sw${String(f.color) === id ? ' on' : ''}" data-c="${id}" style="--c:${hex}" aria-label="${nm}"><span>${nm}</span></button>`).join('')}
+      </div></div>
       <div class="group"><textarea class="row-input notes-in" id="f-notes" placeholder="Notes">${esc(f.notes)}</textarea></div>
       ${ev ? '<div class="group"><button class="row center red" id="ed-del">Delete Event</button></div>' : ''}
     </div>`;
@@ -871,6 +887,11 @@ function drawEditor() {
     const b = e.target.closest('[data-p]'); if (!b) return;
     f.payment = f.payment === b.dataset.p ? '' : b.dataset.p;
     $$('#pay button', el).forEach((c) => c.classList.toggle('on', c.dataset.p === f.payment)); onFormChange();
+  };
+  $('#f-color', el).onclick = (e) => {
+    const b = e.target.closest('[data-c]'); if (!b) return;
+    f.color = b.dataset.c;
+    $$('#f-color .sw', el).forEach((x) => x.classList.toggle('on', x === b)); onFormChange();
   };
   $('#ed-cancel', el).onclick = () => popSheet();
   $('#ed-save', el).onclick = () => saveEvent().catch((e) => { $('#ed-save', el).disabled = false; handleErr(e); });
@@ -964,7 +985,9 @@ async function saveEvent() {
   Object.keys(priv).forEach((k) => { if (k.startsWith('gb')) delete priv[k]; });
   if (w) Object.assign(priv, encodeWork(w));
   body.extendedProperties = { ...(body.extendedProperties || {}), private: priv };
-  if (w) body.colorId = WORK_COLOR; else if (ev && ev.work && body.colorId === WORK_COLOR) delete body.colorId;
+  if (f.color && GCOLORS[f.color]) { body.colorId = String(f.color); priv.gbCol = String(f.color); body.extendedProperties.private = priv; }
+  else if (w) body.colorId = WORK_COLOR;
+  else delete body.colorId;
   const calId = ev ? ev.calId : (w ? workCalId() : (f.calId || workCalId()));
   const base = `${CAL}/calendars/${encodeURIComponent(calId)}/events`;
   if (ev) await api(`${base}/${encodeURIComponent(ev.id)}`, { method: 'PUT', json: body });
