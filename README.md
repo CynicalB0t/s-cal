@@ -40,3 +40,6 @@ Reminders are sent by Google Calendar. On her iPhone, install the **Google Calen
 3. Go to calendar.google.com, open **Settings → Import & export → Import**, and choose that file.
 4. Back on icloud.com, turn **Public Calendar** off again.
 5. On her iPhone, go to **Settings → Calendar → Accounts**, add her Google account and turn on Calendars. Then set **Default Calendar** to her Google calendar, so new events go to Google.
+
+## Releasing an update
+Bump the version number in three places so phones pick it up on next open: `const V` in `sw.js`, and the `?v=` numbers on `styles.css`, `config.js` and `app.js` in `index.html`.

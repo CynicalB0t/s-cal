@@ -1,10 +1,12 @@
-const VERSION = 's-cal-v7';
-const SHELL = ['./', './index.html', './app.js', './styles.css', './config.js',
+// When releasing: bump V here AND the ?v= numbers in index.html.
+const V = 8;
+const VERSION = 's-cal-v' + V;
+const SHELL = ['./', `./app.js?v=${V}`, `./styles.css?v=${V}`, `./config.js?v=${V}`,
   './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) =>
-    Promise.allSettled(SHELL.map((u) => c.add(u)))).then(() => self.skipWaiting()));
+    Promise.allSettled(SHELL.map((u) => c.add(new Request(u, { cache: 'reload' }))))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -13,14 +15,42 @@ self.addEventListener('activate', (e) => {
     .then(() => self.clients.claim()));
 });
 
-// Network first for the app's own files (so updates arrive), cache as offline fallback.
-self.addEventListener('fetch', (e) => {
-  const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  e.respondWith(
-    fetch(e.request.url, { cache: 'no-cache', credentials: 'same-origin' }).then((res) => {
-      if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); }
+const put = (req, res) => caches.open(VERSION).then((c) => c.put(req, res)).catch(() => {});
+const fallback = (req) => caches.match(req, { ignoreSearch: true }).then((r) => r || caches.match('./'));
+
+// The page itself: always try the network first so new versions appear on the next open.
+// On a very slow connection, fall back to the saved copy after 3 seconds.
+function networkFirst(req) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (r) => { if (!done && r) { done = true; resolve(r); } };
+    const net = fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' }).then((res) => {
+      if (res.ok) put(req, res.clone());
       return res;
-    }).catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || caches.match('./index.html')))
-  );
+    });
+    const t = setTimeout(() => fallback(req).then(finish), 3000);
+    net.then((r) => { clearTimeout(t); finish(r); })
+      .catch(() => fallback(req).then((r) => { clearTimeout(t); if (!done) { done = true; resolve(r || Response.error()); } }));
+  });
+}
+// Versioned files (app.js?v=8 ...) never change, so the saved copy is used instantly.
+function cacheFirst(req) {
+  return caches.match(req).then((hit) => hit || fetch(req).then((res) => { if (res.ok) put(req, res.clone()); return res; })
+    .catch(() => fallback(req).then((r) => r || Response.error())));
+}
+// Icons, manifest: show the saved copy, refresh it in the background.
+function staleWhileRevalidate(req, ev) {
+  return caches.match(req).then((hit) => {
+    const net = fetch(req).then((res) => { if (res.ok) put(req, res.clone()); return res; });
+    if (hit) { ev.waitUntil(net.catch(() => {})); return hit; }
+    return net.catch(() => fallback(req).then((r) => r || Response.error()));
+  });
+}
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request, url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== location.origin) return;
+  if (req.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('.html')) e.respondWith(networkFirst(req));
+  else if (url.searchParams.has('v')) e.respondWith(cacheFirst(req));
+  else e.respondWith(staleWhileRevalidate(req, e));
 });

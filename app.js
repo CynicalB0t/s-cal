@@ -58,9 +58,10 @@ function toast(msg, ms = 2600) {
 }
 class AuthPending extends Error {}
 function handleErr(e) {
-  if (e instanceof AuthPending) return;
+  if (e instanceof AuthPending || (e && e.shown)) return;
   console.error(e);
-  toast(navigator.onLine === false ? 'No internet connection' : 'Something went wrong: ' + (e.message || e), 4000);
+  const offline = navigator.onLine === false || e instanceof TypeError;
+  toast(offline ? 'Can’t reach Google. Check your internet connection.' : 'Something went wrong: ' + (e.message || e), 4000);
 }
 
 /* ---------- Google sign-in (OAuth redirect flow, works in iPhone home-screen apps) ---------- */
@@ -130,7 +131,7 @@ async function signOut() {
   if (!confirm('Sign out of S_Cal?')) return;
   const t = store.get('token');
   if (t) { try { await fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t.t), { method: 'POST' }); } catch { /* ignore */ } }
-  ['token', 'email', 'settings', 'settingsFileId', 'cals', 'draft', 'silentTs'].forEach(store.del);
+  ['token', 'email', 'settings', 'settingsFileId', 'cals', 'draft', 'silentTs', 'evc'].forEach(store.del);
   location.reload();
 }
 
@@ -141,14 +142,20 @@ let settingsFileId = store.get('settingsFileId', null);
 let saveT;
 
 async function loadSettings() {
+  const apply = (data) => {
+    const obj = typeof data === 'string' ? JSON.parse(data || '{}') : (data || {});
+    S = Object.assign(defaultSettings(), obj);
+    store.set('settings', S);
+  };
+  if (settingsFileId) {   // fast path: one request using the remembered file id
+    try { apply(await api(`${DRIVE}/files/${settingsFileId}?alt=media`)); return; }
+    catch (e) { if (e.status !== 404) throw e; settingsFileId = null; store.del('settingsFileId'); }
+  }
   const q = encodeURIComponent("name='settings.json'");
   const r = await api(`${DRIVE}/files?spaces=appDataFolder&q=${q}&fields=files(id)`);
   if (r.files && r.files.length) {
     settingsFileId = r.files[0].id; store.set('settingsFileId', settingsFileId);
-    const data = await api(`${DRIVE}/files/${settingsFileId}?alt=media`);
-    const obj = typeof data === 'string' ? JSON.parse(data || '{}') : data;
-    S = Object.assign(defaultSettings(), obj);
-    store.set('settings', S);
+    apply(await api(`${DRIVE}/files/${settingsFileId}?alt=media`));
   } else {
     settingsFileId = null;
     await saveSettingsNow();
@@ -193,7 +200,10 @@ function rememberCustomer(name, phone, visit) {
 
 /* ---------- Calendars & events ---------- */
 let cals = store.get('cals', []);
-const monthCache = new Map();
+const monthCache = new Map();   // fresh events per month grid
+const staleMonths = new Map();  // older copy, shown instantly while refreshing
+const inflight = new Map();
+let cacheGen = 0;
 
 async function loadCalendars() {
   const r = await api(`${CAL}/users/me/calendarList?minAccessRole=reader&maxResults=250`);
@@ -202,6 +212,8 @@ async function loadCalendars() {
     writable: ['owner', 'writer'].includes(c.accessRole), primary: !!c.primary, selected: !!c.selected
   })).sort((a, b) => (b.primary - a.primary) || a.name.localeCompare(b.name));
   store.set('cals', cals);
+}
+function applyCalDefaults() {
   let changed = false;
   if (!S.visibleCals) { S.visibleCals = cals.filter((c) => c.primary || c.selected).map((c) => c.id); changed = true; }
   if (!S.workCal || !cals.some((c) => c.id === S.workCal)) { S.workCal = (cals.find((c) => c.primary) || cals[0] || {}).id || 'primary'; changed = true; }
@@ -209,6 +221,7 @@ async function loadCalendars() {
 }
 const workCalId = () => S.workCal || 'primary';
 const calById = (id) => cals.find((c) => c.id === id) || { id, name: 'Calendar', color: '#b85c74', writable: id === workCalId() };
+const EV_FIELDS = '&fields=' + encodeURIComponent('nextPageToken,items(id,summary,description,location,start,end,colorId,recurringEventId,reminders,extendedProperties)');
 const visibleCalIds = () => {
   const ids = (S.visibleCals || []).filter((id) => cals.some((c) => c.id === id));
   if (!ids.includes(workCalId())) ids.unshift(workCalId());
@@ -219,7 +232,7 @@ async function listEvents(calId, tMin, tMax, extra = '') {
   let out = [], pt = '';
   do {
     const u = `${CAL}/calendars/${encodeURIComponent(calId)}/events?singleEvents=true&orderBy=startTime&maxResults=2500` +
-      `&timeMin=${encodeURIComponent(tMin.toISOString())}&timeMax=${encodeURIComponent(tMax.toISOString())}${extra}` +
+      `&timeMin=${encodeURIComponent(tMin.toISOString())}&timeMax=${encodeURIComponent(tMax.toISOString())}${extra}${EV_FIELDS}` +
       (pt ? '&pageToken=' + encodeURIComponent(pt) : '');
     const r = await api(u);
     out = out.concat(r.items || []);
@@ -228,9 +241,16 @@ async function listEvents(calId, tMin, tMax, extra = '') {
   return out;
 }
 async function eventsForRange(start, end) {
+  let fail = null;
   const lists = await Promise.all(visibleCalIds().map((id) =>
     listEvents(id, start, end).then((items) => items.map((e) => normEvent(e, id)))
-      .catch((err) => { if (err instanceof AuthPending) throw err; console.warn(id, err); return []; })));
+      .catch((err) => {
+        if (err instanceof AuthPending) throw err;
+        // A calendar that was removed / unshared: skip it. Anything else (offline, server error): report it.
+        if (err.status === 403 || err.status === 404 || err.status === 410) { console.warn(id, err); return []; }
+        fail = err; return [];
+      })));
+  if (fail) throw fail;
   return lists.flat().sort((a, b) => a.start - b.start);
 }
 function normEvent(e, calId) {
@@ -267,7 +287,8 @@ function decodeWork(e) {
 }
 function encodeWork(w) {
   const props = { gbWork: '1', gbCust: custKey(w.customer), gbV: '1' };
-  const json = JSON.stringify(w);
+  // Escape non-ASCII so 900 characters = 900 bytes (Google limits each value's size)
+  const json = JSON.stringify(w).replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
   for (let i = 0, k = 0; i < json.length; i += 900, k++) props['gbD' + k] = json.slice(i, i + 900);
   return props;
 }
@@ -289,7 +310,12 @@ function workSummary(w) {
   L.push('Total: ' + money(t.total));
   return L.join('\n');
 }
-function invalidateCache() { monthCache.clear(); }
+function invalidateCache() {
+  monthCache.forEach((v, k) => staleMonths.set(k, v));
+  monthCache.clear(); inflight.clear(); cacheGen++;
+  workHist = null;
+  if (rep.data) { rep.data = null; rep.auto = true; }
+}
 
 
 /* ================= Apple Calendar style UI ================= */
@@ -312,9 +338,10 @@ const GCOLORS = { 1: ['Lavender', '#7986cb'], 2: ['Sage', '#33b679'], 3: ['Grape
 // The colour the person chose for this event ('' = default)
 function chosenColor(ev) {
   const raw = ev.raw || {}, priv = (raw.extendedProperties && raw.extendedProperties.private) || {};
-  if (priv.gbCol && GCOLORS[priv.gbCol]) return priv.gbCol;
-  if (raw.colorId && GCOLORS[raw.colorId] && !(ev.work && raw.colorId === WORK_COLOR)) return raw.colorId;
-  return '';
+  const cid = raw.colorId;
+  if (!cid || !GCOLORS[cid]) return '';
+  if (ev.work && cid === WORK_COLOR && priv.gbCol !== WORK_COLOR) return ''; // default client colour
+  return cid;
 }
 const defaultColor = (ev) => (ev.work ? CLIENT_COLOR : calById(ev.calId).color);
 const evColor = (ev) => { const c = chosenColor(ev); return c ? GCOLORS[c][1] : defaultColor(ev); };
@@ -361,7 +388,8 @@ function setNav(left = '', right = '', title = '') {
   $('#nav').innerHTML = `<div class="nav-l">${left}</div><div class="nav-t">${title}</div><div class="nav-r">${right}</div>`;
 }
 const backBtn = (label, id) => `<button class="nav-back" id="${id}">${IC.chev}<span>${esc(label)}</span></button>`;
-const iconBtn = (icon, id, on) => `<button class="nav-icon${on ? ' on' : ''}" id="${id}" aria-label="${icon}">${IC[icon]}</button>`;
+const ICON_LABEL = { list: 'List view', plus: 'Add event' };
+const iconBtn = (icon, id, on) => `<button class="nav-icon${on ? ' on' : ''}" id="${id}" aria-label="${ICON_LABEL[icon] || icon}">${IC[icon]}</button>`;
 function bindNavAdd(opts) {
   const b = $('#nav-add'); if (b) b.onclick = () => openAddMenu(opts ? opts() : {});
   const l = $('#nav-list'); if (l) l.onclick = () => {
@@ -421,14 +449,54 @@ function popSheet() {
 function closeAllSheets() { while (sheets.length) popSheet(); }
 
 /* ---------- events per month ---------- */
-async function getMonthEvents(y, m) {
+const gridRange = (y, m) => { const first = new Date(y, m, 1), gs = addDays(first, -first.getDay()); return [gs, addDays(gs, 42)]; };
+function getMonthEvents(y, m) {
+  const key = `${y}-${m}`;
+  if (monthCache.has(key)) return Promise.resolve(monthCache.get(key));
+  if (inflight.has(key)) return inflight.get(key);
+  const gen = cacheGen, [gs, ge] = gridRange(y, m);
+  const p = eventsForRange(gs, ge).then((evs) => {
+    if (gen === cacheGen) { monthCache.set(key, evs); staleMonths.delete(key); inflight.delete(key); persistMonth(key, evs); }
+    return evs;
+  }, (e) => { if (gen === cacheGen) inflight.delete(key); throw e; });
+  inflight.set(key, p);
+  return p;
+}
+// Best data available right now without waiting: fresh, else stale, else saved on the phone.
+const visKey = () => visibleCalIds().join('|');
+function peekMonth(y, m) {
   const key = `${y}-${m}`;
   if (monthCache.has(key)) return monthCache.get(key);
-  const first = new Date(y, m, 1), gs = addDays(first, -first.getDay());
-  const evs = await eventsForRange(gs, addDays(gs, 42));
-  monthCache.set(key, evs);
-  return evs;
+  if (staleMonths.has(key)) return staleMonths.get(key);
+  const saved = store.get('evc', {})[key];
+  if (saved && saved.v === visKey()) {
+    try {
+      const evs = saved.items.map(([calId, raw]) => normEvent(raw, calId));
+      staleMonths.set(key, evs); return evs;
+    } catch { /* ignore bad cache */ }
+  }
+  return null;
 }
+function persistMonth(key, evs) {
+  const all = store.get('evc', {});
+  all[key] = { ts: Date.now(), v: visKey(), items: evs.map((e) => [e.calId, e.raw]) };
+  Object.keys(all).sort((a, b) => all[b].ts - all[a].ts).slice(4).forEach((k) => delete all[k]);
+  store.set('evc', all);
+}
+// After a save/delete, update the copies on screen straight away (the fresh fetch follows).
+function applyLocal(removeId, raw, calId) {
+  const nu = raw ? normEvent(raw, calId) : null;
+  staleMonths.forEach((list, key) => {
+    let out = list.filter((e) => e.id !== removeId && !(nu && e.id === nu.id));
+    if (nu) {
+      const [y, m] = key.split('-').map(Number), [gs, ge] = gridRange(y, m);
+      if (nu.start < ge && (nu.end > gs || nu.start >= gs)) out = out.concat(nu).sort((a, b) => a.start - b.start);
+    }
+    staleMonths.set(key, out);
+  });
+}
+const loadErrorHtml = '<div class="empty load-err">Couldn’t load your events.<br>Check your internet connection.<br><button class="btn-fill retry">Try again</button></div>';
+function bindRetry() { $$('#view .retry').forEach((b) => b.onclick = () => { invalidateCache(); render(); }); }
 function eventDays(ev) {
   const out = [];
   let d = midnight(ev.start);
@@ -489,13 +557,19 @@ async function renderMonth() {
     const now = new Date();
     selDate = (now.getFullYear() === y && now.getMonth() === m) ? midnight(now) : new Date(y, m, 1);
   }
-  const cached = monthCache.get(`${y}-${m}`);
-  draw(cached || [], !cached);
-  if (!cached) {
-    const evs = await getMonthEvents(y, m);
-    if (seq === renderSeq && tab === 'calendar' && calView === 'month') draw(evs, false);
+  const shown = peekMonth(y, m), fresh = monthCache.has(`${y}-${m}`);
+  let lastHtml = '';
+  draw(shown || [], !shown);
+  if (!fresh) {
+    try {
+      const evs = await getMonthEvents(y, m);
+      if (seq === renderSeq && tab === 'calendar' && calView === 'month') draw(evs, false);
+    } catch (e) {
+      if (!shown && !(e instanceof AuthPending) && seq === renderSeq && tab === 'calendar' && calView === 'month') { draw([], false, true); e.shown = true; }
+      throw e;
+    }
   }
-  function draw(evs, loading) {
+  function draw(evs, loading, failed) {
     const map = byDayMap(evs), today = ymd(new Date()), first = new Date(y, m, 1), n = new Date(y, m + 1, 0).getDate();
     const cur = y === new Date().getFullYear() && m === new Date().getMonth();
     const sel = ymd(selDate);
@@ -511,18 +585,22 @@ async function renderMonth() {
     const dayEvs = map[sel] || [];
     const { evN, cust } = dayCounts(dayEvs);
     const income = dayEvs.filter((e) => e.work).reduce((a, e) => a + workTotals(e.work).total, 0);
-    $('#view').innerHTML = `<div class="cal-page">
+    const html = `<div class="cal-page">
       <div class="month-sticky"><div class="large-title${cur ? ' red' : ''}">${MONTHS[m]}</div>
       <div class="dow-row">${DOW1.map((d, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${d}</span>`).join('')}</div></div>
       <div class="month-grid" id="mgrid">${cells}</div>
       <div class="list-day-head"><span>${longDate(selDate)}</span>
         <span class="muted small">${evN ? `${evN} event${evN === 1 ? '' : 's'}` : ''}${cust ? ` · ${cust} customer${cust === 1 ? '' : 's'}` : ''}${income ? ` · ${money(income)}` : ''}</span></div>
-      ${loading ? '<div class="spinner"></div>' : listRows(dayEvs)}
+      ${failed ? loadErrorHtml : loading ? '<div class="spinner"></div>' : listRows(dayEvs)}
       <div class="hint-line">Tap a selected day again to open it</div>
       </div>`;
+    if (html === lastHtml) return; // nothing changed: avoid flicker
+    lastHtml = html;
+    $('#view').innerHTML = html;
+    bindRetry();
     $$('.mday[data-d]').forEach((b) => b.onclick = () => {
       if (b.dataset.d === ymd(selDate)) { calView = 'day'; dayScrolled = null; window.scrollTo(0, 0); render(); return; }
-      selDate = parseYmd(b.dataset.d); draw(evs, loading);
+      selDate = parseYmd(b.dataset.d); draw(evs, loading, failed);
     });
     bindListRows($('#view'), dayEvs);
     onSwipe($('#mgrid'), (dir) => {
@@ -553,11 +631,26 @@ async function renderSchedule() {
   if (!schedFrom) schedFrom = new Date(now.getFullYear(), now.getMonth(), 1);
   setNav('', iconBtn('list', 'nav-list', true) + iconBtn('plus', 'nav-add'));
   bindNavAdd(() => ({ date: ymd(new Date()) }));
-  if (!$('#view .sched')) $('#view').innerHTML = '<div class="cal-page"><div class="spinner"></div></div>';
   const months = [];
   for (let i = 0; i < schedMonths; i++) months.push(new Date(schedFrom.getFullYear(), schedFrom.getMonth() + i, 1));
-  const lists = await Promise.all(months.map((d) => getMonthEvents(d.getFullYear(), d.getMonth())));
+  const peeks = months.map((d) => peekMonth(d.getFullYear(), d.getMonth()));
+  const allFresh = months.every((d) => monthCache.has(`${d.getFullYear()}-${d.getMonth()}`));
+  if (peeks.every(Boolean)) drawSchedule(months, peeks, now);
+  else if (!$('#view .sched')) $('#view').innerHTML = '<div class="cal-page"><div class="spinner"></div></div>';
+  if (allFresh) return;
+  let lists;
+  try { lists = await Promise.all(months.map((d) => getMonthEvents(d.getFullYear(), d.getMonth()))); }
+  catch (e) {
+    if (!peeks.every(Boolean) && !(e instanceof AuthPending) && seq === renderSeq && tab === 'calendar' && calView === 'schedule') {
+      $('#view').innerHTML = `<div class="cal-page">${loadErrorHtml}</div>`; bindRetry(); e.shown = true;
+    }
+    throw e;
+  }
   if (seq !== renderSeq || tab !== 'calendar' || calView !== 'schedule') return;
+  drawSchedule(months, lists, now);
+}
+let schedLastHtml = '';
+function drawSchedule(months, lists, now) {
   const today = ymd(now), all = [];
   let html = `<div class="cal-page sched"><button class="sched-more top" id="s-earlier">Show earlier</button>`;
   months.forEach((md, i) => {
@@ -584,6 +677,8 @@ async function renderSchedule() {
     if (!any) html += '<div class="snone pad">No events</div>';
   });
   html += `<button class="sched-more" id="s-later">Show more</button></div>`;
+  if (html === schedLastHtml && $('#view .sched')) return;
+  schedLastHtml = html;
   const keepY = window.scrollY, prevH = document.body.scrollHeight;
   $('#view').innerHTML = html;
   $$('.scard').forEach((b) => b.onclick = () => openDetails(all[+b.dataset.a]));
@@ -610,13 +705,19 @@ async function renderDay() {
   setNav(backBtn(MONTHS[m], 'nav-month'), iconBtn('list', 'nav-list') + iconBtn('plus', 'nav-add'));
   $('#nav-month').onclick = () => { viewMonth = new Date(y, m, 1); calView = 'month'; window.scrollTo(0, 0); render(); };
   bindNavAdd(() => ({ date: ymd(selDate) }));
-  const cached = monthCache.get(`${y}-${m}`);
-  draw(cached || [], !cached);
-  if (!cached) {
-    const evs = await getMonthEvents(y, m);
-    if (seq === renderSeq && tab === 'calendar' && calView === 'day') draw(evs, false);
+  const shown = peekMonth(y, m), fresh = monthCache.has(`${y}-${m}`);
+  let lastHtml = '';
+  draw(shown || [], !shown);
+  if (!fresh) {
+    try {
+      const evs = await getMonthEvents(y, m);
+      if (seq === renderSeq && tab === 'calendar' && calView === 'day') draw(evs, false);
+    } catch (e) {
+      if (!shown && !(e instanceof AuthPending) && seq === renderSeq && tab === 'calendar' && calView === 'day') { draw([], false, true); e.shown = true; }
+      throw e;
+    }
   }
-  function draw(evs, loading) {
+  function draw(evs, loading, failed) {
     const map = byDayMap(evs), today = ymd(new Date()), k = ymd(d);
     const ws = addDays(d, -d.getDay());
     const strip = [0, 1, 2, 3, 4, 5, 6].map((i) => {
@@ -625,24 +726,30 @@ async function renderDay() {
     }).join('');
     const dayEvs = map[k] || [];
     const income = dayEvs.filter((e) => e.work).reduce((a, e) => a + workTotals(e.work).total, 0);
-    $('#view').innerHTML = `<div class="cal-page day-page">
+    const html = `<div class="cal-page day-page">
       <div class="day-sticky">
         <div class="dow-row">${DOW1.map((x, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${x}</span>`).join('')}</div>
         <div class="week-strip" id="wstrip">${strip}</div>
         <div class="day-title">${longDate(d)}${income ? `<span class="amount">· ${money(income)}</span>` : ''}</div>
       </div>
-      <div id="day-body">${loading ? '<div class="spinner"></div>' : dayGrid(dayEvs, d)}</div>
+      <div id="day-body">${failed ? loadErrorHtml : loading ? '<div class="spinner"></div>' : dayGrid(dayEvs, d)}</div>
     </div>`;
-    $$('.wday').forEach((b) => b.onclick = () => { selDate = parseYmd(b.dataset.d); dayScrolled = null; draw(evs, loading); maybeRefetch(); });
+    if (html === lastHtml) return;
+    lastHtml = html;
+    $('#view').innerHTML = html;
+    bindRetry();
+    $$('.wday').forEach((b) => b.onclick = () => { selDate = parseYmd(b.dataset.d); dayScrolled = null; draw(evs, loading, failed); maybeRefetch(); });
     onSwipe($('#wstrip'), (dir) => { if (dir === 'left' || dir === 'right') shiftDay(dir === 'left' ? 7 : -7); });
     onSwipe($('#day-body'), (dir) => { if (dir === 'left' || dir === 'right') shiftDay(dir === 'left' ? 1 : -1); });
     bindGrid(dayEvs, d);
     if (!loading && dayScrolled !== k) {
       dayScrolled = k;
       const now = new Date();
-      const h = k === today ? Math.max(0, now.getHours() - 1) : 8;
-      const grid = $('.tgrid');
-      if (grid) window.scrollTo(0, grid.getBoundingClientRect().top + window.scrollY - 170 + h * HOUR_H);
+      const first = dayEvs.filter((e) => !e.allDay && sameDay(e.start, d)).map((e) => e.start.getHours())[0];
+      const h = k === today ? Math.max(0, now.getHours() - 1) : Math.min(8, first ?? 8);
+      const grid = $('.tgrid'), sticky = $('.day-sticky');
+      // Put the chosen hour just below the sticky header (header height varies with text size)
+      if (grid) window.scrollTo(0, grid.getBoundingClientRect().top + window.scrollY + h * HOUR_H - (sticky ? sticky.getBoundingClientRect().bottom : 170) - 8);
     }
   }
   function maybeRefetch() { if (selDate.getMonth() !== m || selDate.getFullYear() !== y) render(); }
@@ -750,7 +857,7 @@ function openDetails(ev) {
 async function deleteEvent(ev) {
   if (!confirm(`Delete “${ev.title}”?`)) return;
   await api(`${CAL}/calendars/${encodeURIComponent(ev.calId)}/events/${encodeURIComponent(ev.id)}`, { method: 'DELETE' });
-  invalidateCache(); closeAllSheets(); toast('Event deleted'); render();
+  invalidateCache(); applyLocal(ev.id, null); closeAllSheets(); toast('Event deleted'); render();
 }
 
 /* ---------- event editor (iOS "New Event" sheet) ---------- */
@@ -801,7 +908,7 @@ function drawEditor() {
   const remOpts = REMINDERS.map(([v, l]) => `<option value="${v}"${String(f.reminder) === String(v) ? ' selected' : ''}>${l}</option>`).join('') +
     (f.reminder === 'default' ? '<option value="default" selected>Google default</option>' : '');
   const dl = (id, list) => `<datalist id="${id}">${list.map((x) => `<option value="${esc(x.name)}">`).join('')}</datalist>`;
-  const custList = Object.values(S.customers).sort((a, b) => a.name.localeCompare(b.name));
+  const custList = Object.values(S.customers).filter((c) => c && c.name).sort((a, b) => String(a.name).localeCompare(String(b.name)));
   const sw = (id, on) => `<span class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><i></i></span>`;
   el.innerHTML = `
     <div class="sheet-nav"><button class="nav-txt" id="ed-cancel">Cancel</button><b>${ev ? 'Edit Event' : (f.work ? 'New Appointment' : 'New Event')}</b>
@@ -855,6 +962,8 @@ function drawEditor() {
   bind('f-loc', 'location'); bind('f-notes', 'notes'); bind('f-edate', 'endDate', 'change'); bind('f-etime', 'endTime', 'change');
   bind('f-rem', 'reminder', 'change', (x) => (x.value === 'default' ? 'default' : Number(x.value)));
   bind('f-cal', 'calId', 'change');
+  const fcal = $('#f-cal', el);
+  if (fcal) fcal.addEventListener('change', () => { const d = $('#f-color .sw.def', el); if (d) d.style.setProperty('--c', calById(f.calId).color); });
   $('#f-customer', el).addEventListener('change', () => {
     const c = S.customers[custKey(f.customer)];
     if (c && c.phone && !f.phone) { f.phone = c.phone; $('#f-phone', el).value = c.phone; onFormChange(); }
@@ -975,7 +1084,10 @@ async function saveEvent() {
     start = { dateTime: isoLocal(s), timeZone: TZ }; end = { dateTime: isoLocal(e), timeZone: TZ };
   }
   $('#ed-save', el).disabled = true;
-  const body = ev ? JSON.parse(JSON.stringify(ev.raw)) : {};
+  // Start from the latest full copy of the event, so details we don't show (guests, video links,
+  // changes made on another device) are kept when we save.
+  const evUrl = ev && `${CAL}/calendars/${encodeURIComponent(ev.calId)}/events/${encodeURIComponent(ev.id)}`;
+  const body = ev ? await api(evUrl) : {};
   body.summary = String(f.title).trim() || (w ? autoTitle(w.customer) : '');
   body.location = f.location || '';
   body.description = (String(f.notes || '').trim() + (w ? MARK + workSummary(w) : '')).trim();
@@ -989,10 +1101,19 @@ async function saveEvent() {
   if (f.color && GCOLORS[f.color]) { body.colorId = String(f.color); priv.gbCol = String(f.color); body.extendedProperties.private = priv; }
   else if (w) body.colorId = WORK_COLOR;
   else delete body.colorId;
-  const calId = ev ? ev.calId : (w ? workCalId() : (f.calId || workCalId()));
+  let calId = ev ? ev.calId : (w ? workCalId() : (f.calId || workCalId()));
   const base = `${CAL}/calendars/${encodeURIComponent(calId)}/events`;
-  if (ev) await api(`${base}/${encodeURIComponent(ev.id)}`, { method: 'PUT', json: body });
-  else await api(base, { method: 'POST', json: body });
+  let saved;
+  if (ev) saved = await api(evUrl, { method: 'PUT', json: body });
+  else saved = await api(base, { method: 'POST', json: body });
+  // A personal event turned into a client appointment moves to the client calendar,
+  // so it is counted in Reports and Customers.
+  if (ev && w && calId !== workCalId() && !ev.recurring) {
+    try {
+      saved = await api(`${evUrl}/move?destination=${encodeURIComponent(workCalId())}`, { method: 'POST' });
+      calId = workCalId();
+    } catch (e) { if (e instanceof AuthPending) throw e; console.warn('move failed', e); }
+  }
   if (w) {
     w.services.forEach((s) => rememberItem('services', s.name, s.price));
     w.products.forEach((p) => rememberItem('products', p.name, p.price));
@@ -1000,6 +1121,7 @@ async function saveEvent() {
     saveSettings();
   }
   invalidateCache();
+  if (saved && saved.id) applyLocal(ev ? ev.id : null, saved, calId);
   selDate = parseYmd(f.startDate);
   viewMonth = new Date(selDate.getFullYear(), selDate.getMonth(), 1);
   if (tab === 'calendar' && calView === 'year') calView = 'month';
@@ -1014,7 +1136,7 @@ let custSearch = '';
 function renderCustomers() {
   setNav('', iconBtn('plus', 'nav-add'));
   $('#nav-add').onclick = () => openEditor(null, { work: true, date: ymd(new Date()) });
-  const list = Object.entries(S.customers).sort((a, b) => a[1].name.localeCompare(b[1].name));
+  const list = Object.entries(S.customers).filter(([, c]) => c && c.name).sort((a, b) => String(a[1].name).localeCompare(String(b[1].name)));
   $('#view').innerHTML = `<div class="page"><div class="large-title">Customers</div>
     <input class="searchbar" id="c-search" type="search" placeholder="Search" value="${esc(custSearch)}">
     <div id="c-list"></div></div>`;
@@ -1023,7 +1145,7 @@ function renderCustomers() {
     const rows = list.filter(([, c]) => !q || c.name.toLowerCase().includes(q) || (c.phone || '').includes(q));
     if (!rows.length) { $('#c-list').innerHTML = `<div class="empty">${list.length ? 'No results' : 'Customers appear here after you add a client appointment.'}</div>`; return; }
     const groups = {};
-    rows.forEach(([k, c]) => { const L = /[a-z]/i.test(c.name[0]) ? c.name[0].toUpperCase() : '#'; (groups[L] = groups[L] || []).push([k, c]); });
+    rows.forEach(([k, c]) => { const ch = String(c.name).charAt(0); const L = /[a-z]/i.test(ch) ? ch.toUpperCase() : '#'; (groups[L] = groups[L] || []).push([k, c]); });
     $('#c-list').innerHTML = Object.keys(groups).sort().map((L) => `<div class="group-label">${L}</div><div class="group">${groups[L].map(([k, c]) =>
       `<button class="row" data-k="${esc(k)}"><span>${esc(c.name)}</span><span class="val muted small">${c.lastVisit ? fmtShort(parseYmd(c.lastVisit)) : ''}</span></button>`).join('')}</div>`).join('') +
       `<div class="foot-note">${rows.length} customer${rows.length === 1 ? '' : 's'}</div>`;
@@ -1037,9 +1159,8 @@ async function openCustomer(key) {
   const el = pushSheet(`<div class="sheet-nav"><button class="nav-back" data-close>${IC.chev}<span>Customers</span></button><span></span><span></span></div>
     <div class="sheet-body" id="cu-body"><div class="spinner"></div></div>`);
   el.classList.add('grouped');
-  const evs = (await listEvents(workCalId(), HISTORY_START, addDays(new Date(), 400),
-    '&privateExtendedProperty=' + encodeURIComponent('gbCust=' + key)))
-    .map((e) => normEvent(e, workCalId())).filter((e) => e.work);
+  const evs = (await workEvents()).filter((e) => custKey(e.work.customer) === key);
+  if (!sheets.includes(el)) return;
   const past = evs.filter((e) => e.start <= new Date());
   const total = past.reduce((a, e) => a + workTotals(e.work).total, 0);
   const prodCount = {};
@@ -1074,7 +1195,20 @@ async function openCustomer(key) {
   $$('#cu-body [data-i]', el).forEach((b) => b.onclick = () => openDetails(list[+b.dataset.i]));
 }
 /* ---------- Reports ---------- */
-let rep = { from: null, to: null, preset: 'thisMonth', data: null };
+let rep = { from: null, to: null, preset: 'thisMonth', data: null, auto: false };
+// All client appointments (one request, cached until something changes)
+let workHist = null;
+async function workEvents(minEnd) {
+  const want = minEnd || addDays(new Date(), 400);
+  if (workHist && workHist.end >= want) return (await workHist.p);
+  const end = new Date(Math.max(want, addDays(new Date(), 400)));
+  const p = listEvents(workCalId(), HISTORY_START, end, '&privateExtendedProperty=' + encodeURIComponent('gbWork=1'))
+    .then((items) => items.map((e) => normEvent(e, workCalId())).filter((e) => e.work));
+  const h = { end, p };
+  workHist = h;
+  p.catch(() => { if (workHist === h) workHist = null; });
+  return p;
+}
 function presetRange(p) {
   const n = new Date();
   if (p === 'thisMonth') return [new Date(n.getFullYear(), n.getMonth(), 1), new Date(n.getFullYear(), n.getMonth() + 1, 0)];
@@ -1104,15 +1238,15 @@ function renderReports() {
   $('#r-to').onchange = (e) => { rep.to = e.target.value; clearPreset(); };
   $('#r-go').onclick = () => runReport().catch(handleErr);
   if (rep.data) drawReport(rep.data);
+  else if (rep.auto) { rep.auto = false; runReport().catch(handleErr); }
 }
 async function runReport() {
   if (!rep.from || !rep.to || rep.to < rep.from) { toast('Please choose a valid date range'); return; }
   $('#r-out').innerHTML = '<div class="spinner"></div>';
   const start = parseYmd(rep.from), end = addDays(parseYmd(rep.to), 1);
-  const all = (await listEvents(workCalId(), HISTORY_START, end, '&privateExtendedProperty=' + encodeURIComponent('gbWork=1')))
-    .map((e) => normEvent(e, workCalId())).filter((e) => e.work);
+  const all = (await workEvents(end)).filter((e) => e.start < end);
   rep.data = computeReport(all, start, end);
-  drawReport(rep.data);
+  if (tab === 'reports') drawReport(rep.data);
   preloadLibs();
 }
 function computeReport(all, start, end) {
@@ -1153,18 +1287,18 @@ function hbars(entries, fmt) {
     <div class="track"><div class="fill" style="width:${(v / max * 100).toFixed(1)}%"></div></div></div>`).join('');
 }
 function chartSvg(R) {
-  const W = 340, H = 170, pl = 6, pr = 6, pt = 14, pb = 22;
+  const W = 340, H = 190, pl = 6, pr = 6, pt = 20, pb = 26;
   const n = R.buckets.length || 1, max = Math.max(1, ...R.buckets.map((b) => b.v));
   const bw = (W - pl - pr) / n, gap = Math.min(4, bw * 0.25);
-  const lblEvery = Math.ceil(n / 7);
+  const lblEvery = Math.ceil(n / 6);
   let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Income chart">`;
-  s += `<line x1="${pl}" x2="${W - pr}" y1="${H - pb}" y2="${H - pb}" stroke="#eee2df"/>`;
+  s += `<line x1="${pl}" x2="${W - pr}" y1="${H - pb}" y2="${H - pb}" stroke="#999"/>`;
   R.buckets.forEach((b, i) => {
     const h = (b.v / max) * (H - pt - pb), x = pl + i * bw + gap / 2, y = H - pb - h;
     if (b.v > 0) s += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(1, bw - gap).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="#b85c74"><title>${esc(bucketLabel(b, R.mode))}: ${money(b.v)}</title></rect>`;
-    if (i % lblEvery === 0) s += `<text x="${(x + (bw - gap) / 2).toFixed(1)}" y="${H - 6}" font-size="9" text-anchor="middle" fill="#8a7b80">${esc(bucketLabel(b, R.mode, true))}</text>`;
+    if (i % lblEvery === 0) s += `<text x="${(x + (bw - gap) / 2).toFixed(1)}" y="${H - 6}" font-size="13" font-weight="700" text-anchor="middle" fill="#222">${esc(bucketLabel(b, R.mode, true))}</text>`;
   });
-  s += `<text x="${pl}" y="10" font-size="9" fill="#8a7b80">Peak ${money(max)}</text></svg>`;
+  s += `<text x="${pl}" y="14" font-size="13" font-weight="700" fill="#222">Peak ${money(max)}</text></svg>`;
   return s;
 }
 function bucketLabel(b, mode, short) {
@@ -1313,12 +1447,13 @@ function renderSettings() {
   const adder = (inp, key) => () => { const v = $(inp).value.trim(); if (!v) return; rememberItem(key, v, null); saveSettings(); renderSettings(); };
   $('#s-svc-add').onclick = adder('#s-svc', 'services');
   $('#s-prod-add').onclick = adder('#s-prod', 'products');
+  $('#s-svc').onkeydown = (e) => { if (e.key === 'Enter') adder('#s-svc', 'services')(); };
+  $('#s-prod').onkeydown = (e) => { if (e.key === 'Enter') adder('#s-prod', 'products')(); };
   $('#s-rebuild').onclick = () => rebuildCustomers().catch(handleErr);
 }
 async function rebuildCustomers() {
   toast('Scanning calendar…');
-  const evs = (await listEvents(workCalId(), HISTORY_START, addDays(new Date(), 400), '&privateExtendedProperty=' + encodeURIComponent('gbWork=1')))
-    .map((e) => normEvent(e, workCalId())).filter((e) => e.work && e.work.customer);
+  const evs = (await workEvents()).filter((e) => e.work.customer);
   evs.forEach((e) => {
     rememberCustomer(e.work.customer, e.work.phone, e.start <= new Date() ? ymd(e.start) : null);
     e.work.services.forEach((s) => rememberItem('services', s.name, null));
@@ -1338,12 +1473,15 @@ async function boot() {
   }
   if (!tokenValid()) { if (store.get('email')) return reauth(); return showLogin(); }
   showApp();
-  switchTab('calendar');
+  switchTab('calendar');   // draws straight away from what's saved on the phone, then refreshes
   try {
-    if (!store.get('email')) { const u = await api('https://www.googleapis.com/oauth2/v3/userinfo'); store.set('email', u.email); }
-    await Promise.all([loadCalendars(), loadSettings()]);
-    invalidateCache();
-    if (!editor) render();
+    const before = visKey() + '#' + workCalId() + '#' + S.reminder;
+    await Promise.all([
+      store.get('email') ? null : api('https://www.googleapis.com/oauth2/v3/userinfo').then((u) => store.set('email', u.email)),
+      loadCalendars(), loadSettings()]);
+    applyCalDefaults();
+    // Only fetch events again if the settings changed what should be shown
+    if (visKey() + '#' + workCalId() + '#' + S.reminder !== before) { invalidateCache(); if (!editor) render(); }
     await restoreDraft();
   } catch (e) { handleErr(e); }
 }
