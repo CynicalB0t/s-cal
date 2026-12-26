@@ -1,0 +1,24 @@
+# Example config for deploying with the Wrangler CLI (optional — SETUP.md uses the dashboard instead).
+#   npx wrangler kv namespace create SCAL_KV        -> paste the id below
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
+#   npx wrangler deploy
+name = "s-cal-api"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[vars]
+GOOGLE_CLIENT_ID = "925685992314-mqu3f1cg89re7dupu5e0t0ivem7ccgdu.apps.googleusercontent.com"
+# APP_URL = "https://cynicalb0t.github.io/s-cal/"     # default
+# VAPID_SUBJECT = "https://cynicalb0t.github.io/s-cal/" # default (Apple needs an https: or mailto: URL)
+# ALLOW_LOCAL = "1"                                    # only while testing on http://127.0.0.1 / localhost
+
+[[kv_namespaces]]
+binding = "SCAL_KV"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Secret (never put it in this file):
+#   GOOGLE_CLIENT_SECRET
