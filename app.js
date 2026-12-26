@@ -77,7 +77,7 @@ function handleErr(e) {
 }
 
 /* ---------- Quiet error log (Drive app folder: errors.json) ---------- */
-const APP_VERSION = 11;
+const APP_VERSION = 12;
 const ERR_MAX = 200;
 // Never keep sign-in tokens, e-mail addresses or long numbers (phones) in the log
 const scrub = (s) => String(s ?? '').slice(0, 1500)
@@ -411,9 +411,11 @@ function rememberItem(listName, name, price) {
     list.push(o);
   }
 }
+const isDeletedCust = (k) => !!(S.deletedCustomers && S.deletedCustomers[k]);
 const findPreset = (listName, name) => { const n = String(name || '').trim().toLowerCase(); return n ? S[listName].find((x) => x.name.toLowerCase() === n) : null; };
 function rememberCustomer(name, phone, visit) {
   const key = custKey(name); if (!key) return;
+  if (S.deletedCustomers && S.deletedCustomers[key]) delete S.deletedCustomers[key];   // booked again → back in the list
   const c = S.customers[key] || { name: name.trim(), phone: '', notes: '', lastVisit: null };
   c.name = name.trim();
   if (phone) c.phone = phone;
@@ -1736,7 +1738,8 @@ async function doSave(scope) {
   if (w) {
     w.services.forEach((s) => { if (!w.packageId) rememberItem('services', s.name, s.price); else rememberItem('services', s.name, null); });
     w.products.forEach((p) => rememberItem('products', p.name, p.price));
-    rememberCustomer(w.customer, w.phone, f.startDate <= ymd(new Date()) ? f.startDate : null);
+    // Editing an old appointment of a deleted customer doesn't bring them back; a new booking does
+    if (!(ev && isDeletedCust(custKey(w.customer)))) rememberCustomer(w.customer, w.phone, f.startDate <= ymd(new Date()) ? f.startDate : null);
     saveSettings();
   }
   invalidateCache();
@@ -1929,7 +1932,7 @@ function winbackList(evs, now = new Date()) {
     if (e.start <= now) { if (!o.last || e.start > o.last) o.last = e.start; } else o.up = true;
     if (e.work.phone) o.phone = e.work.phone;
   });
-  return Object.entries(by).filter(([k, o]) => o.last && o.last < cutoff && !o.up && !(((S.customers[k] || {}).wbHide || '') > today))
+  return Object.entries(by).filter(([k, o]) => !isDeletedCust(k) && o.last && o.last < cutoff && !o.up && !(((S.customers[k] || {}).wbHide || '') > today))
     .map(([k, o]) => { const c = S.customers[k] || {}; return { key: k, name: c.name || o.name, phone: String(c.phone || o.phone || '').trim(), last: o.last }; })
     .sort((a, b) => b.last - a.last);
 }
@@ -2064,7 +2067,9 @@ async function openCustomer(key) {
     ${upcoming.length ? `<h2 class="group-label">UPCOMING</h2><div class="group">${upcoming.map((e, i) => row(e, i, 'u')).join('')}</div>` : ''}
     ${topProds.length ? `<h2 class="group-label">PRODUCTS BOUGHT</h2><div class="group">${topProds.map(([n, q]) => `<div class="row"><span>${esc(n)}</span><span class="val">× ${q}</span></div>`).join('')}</div>` : ''}
     <h2 class="group-label">VISITS</h2>
-    <div class="group">${visits.length ? visits.map((e, i) => row(e, i, 'i')).join('') : '<div class="row muted">No visits yet</div>'}</div>`;
+    <div class="group">${visits.length ? visits.map((e, i) => row(e, i, 'i')).join('') : '<div class="row muted">No visits yet</div>'}</div>
+    <div class="group cu-del-group"><button class="row center red" id="cu-del">Delete Customer</button></div>
+    <div class="foot-note">Deleting removes ${esc(c.name)} from your customer list, with their notes and packages. Past appointments stay in Reports. Photos stay in your Google Drive.</div>`;
   const saveC = () => {
     if (!S.customers[key]) S.customers[key] = { name: c.name, lastVisit: null };
     const o = S.customers[key];
@@ -2077,6 +2082,48 @@ async function openCustomer(key) {
   $$('#cu-body [data-u]', el).forEach((b) => b.onclick = () => openDetails(upcoming[+b.dataset.u]));
   drawCustPkgs(key, el);
   drawCustPhotos(key, c.name, el);
+  $('#cu-del', el).onclick = () => {
+    const items = [[`Delete ${c.name}`, () => deleteCustomer(key, []).catch(handleErr)]];
+    if (upcoming.length) items.push([`Delete ${c.name} and ${plural(upcoming.length, 'upcoming appointment')}`, () => deleteCustomer(key, upcoming).catch(handleErr)]);
+    openMenu(items, `Delete ${c.name}? You can undo for a few seconds.`);
+  };
+}
+async function deleteCustomer(key, upcoming) {
+  const saved = S.customers[key] ? JSON.parse(JSON.stringify(S.customers[key])) : null;
+  const name = (saved && saved.name) || key;
+  // Remove upcoming appointments first (a repeating series is removed once, as a whole)
+  const removed = [], seen = new Set();
+  for (const ev of upcoming) {
+    const id = ev.recurring && ev.seriesId ? ev.seriesId : ev.id;
+    if (seen.has(ev.calId + '|' + id)) continue;
+    seen.add(ev.calId + '|' + id);
+    const url = evUrlOf(ev.calId, id);
+    let full = ev.raw;
+    try { full = await api(url); } catch (e) { if (e instanceof AuthPending) throw e; }
+    await api(url, { method: 'DELETE' });
+    removed.push([ev.calId, full]);
+  }
+  delete S.customers[key];
+  S.deletedCustomers = S.deletedCustomers || {};
+  S.deletedCustomers[key] = ymd(new Date());
+  saveSettings(); invalidateCache(); closeAllSheets(); render();
+  toast(`Deleted ${name}${removed.length ? ' and ' + plural(removed.length, 'appointment') : ''}`, 8000, { label: 'Undo', fn: async () => {
+    try {
+      if (saved) S.customers[key] = saved;
+      if (S.deletedCustomers) delete S.deletedCustomers[key];
+      saveSettings();
+      for (const [calId, full] of removed) {
+        try { await api(evUrlOf(calId, full.id), { method: 'PUT', json: { ...full, status: 'confirmed' } }); }
+        catch (e) {
+          if (e instanceof AuthPending) throw e;
+          const copy = { ...full };
+          ['id', 'etag', 'htmlLink', 'iCalUID', 'created', 'updated', 'creator', 'organizer', 'sequence', 'hangoutLink', 'conferenceData', 'status', 'kind'].forEach((k) => delete copy[k]);
+          await api(`${CAL}/calendars/${encodeURIComponent(calId)}/events`, { method: 'POST', json: copy });
+        }
+      }
+      invalidateCache(); toast(`${name} restored`); render();
+    } catch (e) { handleErr(e); }
+  } });
 }
 function drawCustPkgs(key, el) {
   const box = $('#cu-pkgs', el); if (!box) return;
@@ -2719,7 +2766,7 @@ async function exportCustomers() {
   const [evs] = await Promise.all([workEvents(), loadScript(LIBS.xlsx)]);
   const by = {};
   evs.forEach((e) => { const k = custKey(e.work.customer); if (k) (by[k] = by[k] || []).push(e); });
-  const keys = new Set([...Object.keys(S.customers).filter((k) => S.customers[k] && S.customers[k].name), ...Object.keys(by)]);
+  const keys = new Set([...Object.keys(S.customers).filter((k) => S.customers[k] && S.customers[k].name), ...Object.keys(by)].filter((k) => !isDeletedCust(k)));
   const rows = [...keys].map((k) => {
     const c = S.customers[k] || {}, list = (by[k] || []).sort((a, b) => a.start - b.start), st = custStats(list);
     const name = c.name || (list[0] && list[0].work.customer) || k;
@@ -2737,7 +2784,7 @@ async function exportCustomers() {
 }
 async function rebuildCustomers() {
   toast('Scanning calendar…');
-  const evs = (await workEvents()).filter((e) => e.work.customer);
+  const evs = (await workEvents()).filter((e) => e.work.customer && !isDeletedCust(custKey(e.work.customer)));
   evs.forEach((e) => {
     rememberCustomer(e.work.customer, e.work.phone, e.start <= new Date() ? ymd(e.start) : null);
     e.work.services.forEach((s) => rememberItem('services', s.name, null));
