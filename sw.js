@@ -1,5 +1,5 @@
 // When releasing: bump V here AND the ?v= numbers in index.html.
-const V = 8;
+const V = 9;
 const VERSION = 's-cal-v' + V;
 const SHELL = ['./', `./app.js?v=${V}`, `./styles.css?v=${V}`, `./config.js?v=${V}`,
   './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
@@ -33,7 +33,7 @@ function networkFirst(req) {
       .catch(() => fallback(req).then((r) => { clearTimeout(t); if (!done) { done = true; resolve(r || Response.error()); } }));
   });
 }
-// Versioned files (app.js?v=8 ...) never change, so the saved copy is used instantly.
+// Versioned files (app.js?v=9 ...) never change, so the saved copy is used instantly.
 function cacheFirst(req) {
   return caches.match(req).then((hit) => hit || fetch(req).then((res) => { if (res.ok) put(req, res.clone()); return res; })
     .catch(() => fallback(req).then((r) => r || Response.error())));

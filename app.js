@@ -52,16 +52,112 @@ const store = {
   del(k) { try { localStorage.removeItem('gb_' + k); } catch { /* ignore */ } }
 };
 let toastT;
-function toast(msg, ms = 2600) {
-  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms);
+// toast('Saved') or toast('Event deleted', 6000, { label: 'Undo', fn: () => ... })
+function toast(msg, ms = 2600, action) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${action ? `<button class="toast-btn">${esc(action.label)}</button>` : ''}`;
+  t.classList.toggle('has-action', !!action);
+  t.classList.add('show');
+  if (action) $('.toast-btn', t).onclick = () => { clearTimeout(toastT); t.classList.remove('show', 'has-action'); action.fn(); };
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show', 'has-action'), ms);
 }
 class AuthPending extends Error {}
 function handleErr(e) {
   if (e instanceof AuthPending || (e && e.shown)) return;
   console.error(e);
   const offline = navigator.onLine === false || e instanceof TypeError;
+  if (!offline) logError(e);
   toast(offline ? 'Can’t reach Google. Check your internet connection.' : 'Something went wrong: ' + (e.message || e), 4000);
+}
+
+/* ---------- Quiet error log (Drive app folder: errors.json) ---------- */
+const APP_VERSION = 9;
+const ERR_MAX = 200;
+// Never keep sign-in tokens, e-mail addresses or long numbers (phones) in the log
+const scrub = (s) => String(s ?? '').slice(0, 1500)
+  .replace(/ya29\.[\w.-]+/g, '[token]').replace(/(access_token|token|Bearer)([=: ]+)[\w.-]+/gi, '$1$2[hidden]')
+  .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]').replace(/\+?\d[\d \-]{6,}\d/g, '[number]')
+  .replace(/\?([^\s)]*)/g, (m, q) => (/^v=\d+(:\d+)*$/.test(q) || !q.includes('=') ? m : '?…'));
+function viewName() { try { return tab + (tab === 'calendar' ? '/' + calView : ''); } catch { return ''; } }
+function logError(e, kind = 'error') {
+  try {
+    if (e instanceof AuthPending) return;
+    const msg = scrub(e && e.message ? e.message : e);
+    if (!msg || /ResizeObserver loop/.test(msg)) return;
+    const q = store.get('errq', []);
+    const last = q[q.length - 1];
+    if (last && last.message === msg && Date.now() - Date.parse(last.time) < 5000) return; // same error repeating
+    const entry = { time: new Date().toISOString(), kind, message: msg, stack: scrub(e && e.stack ? e.stack : '').slice(0, 1200),
+      version: APP_VERSION, view: viewName() };
+    q.push(entry); store.set('errq', q.slice(-50));
+    const recent = store.get('errRecent', []); recent.push(entry); store.set('errRecent', recent.slice(-20));
+    clearTimeout(logError.t); logError.t = setTimeout(flushErrors, 8000);
+  } catch { /* logging must never break the app */ }
+}
+let flushing = false;
+async function flushErrors() {
+  const q = store.get('errq', []);
+  if (!q.length || flushing || !tokenValid() || navigator.onLine === false) return;
+  flushing = true;
+  try {
+    let id = store.get('errFileId', null), list = [];
+    if (!id) {
+      const r = await api(`${DRIVE}/files?spaces=appDataFolder&q=${encodeURIComponent("name='errors.json'")}&fields=files(id)`);
+      id = r.files && r.files.length ? r.files[0].id : null;
+    }
+    if (id) {
+      try { const d = await api(`${DRIVE}/files/${id}?alt=media`); list = Array.isArray(d) ? d : JSON.parse(d || '[]'); }
+      catch (e) { if (e.status === 404) id = null; else throw e; }
+    }
+    const sent = q.length;
+    const body = JSON.stringify(list.concat(q).slice(-ERR_MAX));
+    if (id) await api(`${DRIVE_UP}/files/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
+    else {
+      const b = 'gbe' + Date.now();
+      const mp = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` + JSON.stringify({ name: 'errors.json', parents: ['appDataFolder'] }) +
+        `\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${b}--`;
+      id = (await api(`${DRIVE_UP}/files?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body: mp })).id;
+    }
+    store.set('errFileId', id);
+    store.set('errq', store.get('errq', []).slice(sent));
+  } catch { /* try again later */ } finally { flushing = false; }
+}
+window.addEventListener('error', (ev) => logError(ev.error || ev.message, 'error'));
+window.addEventListener('unhandledrejection', (ev) => logError(ev.reason, 'promise'));
+
+/* ---------- Text size & high contrast (per device, also saved with her settings) ---------- */
+const TEXT_SIZES = [['large', 'Large', 20], ['xl', 'Extra large', 23], ['huge', 'Huge', 26]];
+// iPhone's own Settings > Display > Text Size (Dynamic Type), where the browser exposes it
+function iosTextSize() {
+  try {
+    if (!window.CSS || !CSS.supports('font', '-apple-system-body')) return 'large';
+    const p = document.createElement('span'); p.style.font = '-apple-system-body'; p.style.position = 'absolute'; p.textContent = 'x';
+    document.body.appendChild(p); const px = parseFloat(getComputedStyle(p).fontSize); p.remove();
+    const r = px / 17;
+    return r >= 1.3 ? 'huge' : r >= 1.1 ? 'xl' : 'large';
+  } catch { return 'large'; }
+}
+function displayPrefs() {
+  const d = store.get('display', null) || {};
+  return {
+    textSize: TEXT_SIZES.some((t) => t[0] === d.textSize) ? d.textSize : iosTextSize(),
+    contrast: typeof d.contrast === 'boolean' ? d.contrast : !!(window.matchMedia && matchMedia('(prefers-contrast: more)').matches)
+  };
+}
+let HOUR_H = 68;
+function applyDisplay() {
+  const d = displayPrefs(), h = document.documentElement;
+  TEXT_SIZES.forEach(([k]) => h.classList.toggle('ts-' + k, d.textSize === k && k !== 'large'));
+  h.classList.toggle('hc', d.contrast);
+  const px = (TEXT_SIZES.find((t) => t[0] === d.textSize) || TEXT_SIZES[0])[2];
+  HOUR_H = Math.round(68 * px / 20);
+  return d;
+}
+function setDisplay(patch) {
+  const d = { ...displayPrefs(), ...patch };
+  store.set('display', d);
+  S.display = d; saveSettings();
+  applyDisplay();
 }
 
 /* ---------- Google sign-in (OAuth redirect flow, works in iPhone home-screen apps) ---------- */
@@ -136,8 +232,22 @@ async function signOut() {
 }
 
 /* ---------- Settings (Google Drive hidden app folder) ---------- */
-const defaultSettings = () => ({ products: [], services: [], customers: {}, visibleCals: null, workCal: null, reminder: 60 });
+const defaultSettings = () => ({ products: [], services: [], customers: {}, visibleCals: null, workCal: null, reminder: 60, display: null });
+// Saved services/products are editable presets: { name, price, duration (services, minutes), lastPrice }
+function migrateSettings() {
+  ['services', 'products'].forEach((k) => {
+    if (!Array.isArray(S[k])) S[k] = [];
+    S[k] = S[k].filter((x) => x && String(x.name || '').trim()).map((x) => {
+      const o = { name: String(x.name).trim(), price: x.price !== undefined && x.price !== '' ? x.price : (x.lastPrice ?? null), lastPrice: x.lastPrice ?? null };
+      if (o.price != null) o.price = num(o.price);
+      if (k === 'services') o.duration = Number(x.duration) > 0 ? Math.round(Number(x.duration)) : 60;
+      return o;
+    });
+  });
+  if (!S.customers || typeof S.customers !== 'object') S.customers = {};
+}
 let S = Object.assign(defaultSettings(), store.get('settings', {}));
+migrateSettings();
 let settingsFileId = store.get('settingsFileId', null);
 let saveT;
 
@@ -145,6 +255,7 @@ async function loadSettings() {
   const apply = (data) => {
     const obj = typeof data === 'string' ? JSON.parse(data || '{}') : (data || {});
     S = Object.assign(defaultSettings(), obj);
+    migrateSettings();
     store.set('settings', S);
   };
   if (settingsFileId) {   // fast path: one request using the remembered file id
@@ -185,10 +296,15 @@ function rememberItem(listName, name, price) {
   name = String(name || '').trim(); if (!name) return;
   const list = S[listName];
   const found = list.find((x) => x.name.toLowerCase() === name.toLowerCase());
-  if (found) { if (price !== '' && price != null) found.lastPrice = num(price); }
-  else list.push({ name, lastPrice: price !== '' && price != null ? num(price) : null });
-  list.sort((a, b) => a.name.localeCompare(b.name));
+  const has = price !== '' && price != null;
+  if (found) { if (has) { found.lastPrice = num(price); if (found.price == null) found.price = num(price); } }
+  else {   // new names are added to the end of her presets list
+    const o = { name, price: has ? num(price) : null, lastPrice: has ? num(price) : null };
+    if (listName === 'services') o.duration = 60;
+    list.push(o);
+  }
 }
+const findPreset = (listName, name) => { const n = String(name || '').trim().toLowerCase(); return n ? S[listName].find((x) => x.name.toLowerCase() === n) : null; };
 function rememberCustomer(name, phone, visit) {
   const key = custKey(name); if (!key) return;
   const c = S.customers[key] || { name: name.trim(), phone: '', notes: '', lastVisit: null };
@@ -280,10 +396,12 @@ function decodeWork(e) {
     const w = JSON.parse(s);
     return {
       customer: w.customer || '', phone: w.phone || '', payment: w.payment || '',
+      // Older appointments have no Paid flag: treat them as paid if a payment method was recorded
+      paid: typeof w.paid === 'boolean' ? w.paid : !!w.payment,
       services: Array.isArray(w.services) ? w.services : [],
       products: Array.isArray(w.products) ? w.products : []
     };
-  } catch { return { customer: '', phone: '', payment: '', services: [], products: [] }; }
+  } catch { return { customer: '', phone: '', payment: '', paid: false, services: [], products: [] }; }
 }
 function encodeWork(w) {
   const props = { gbWork: '1', gbCust: custKey(w.customer), gbV: '1' };
@@ -307,9 +425,12 @@ function workSummary(w) {
     w.products.forEach((p) => { const q = p.qty === '' || p.qty == null ? 1 : num(p.qty); L.push(`• ${p.name || 'Product'} × ${q} @ ${money(p.price)} = ${money(q * num(p.price))}`); });
   }
   if (w.payment) L.push('Payment: ' + w.payment);
-  L.push('Total: ' + money(t.total));
+  L.push('Total: ' + money(t.total) + (w.paid ? ' (paid)' : ' (not paid yet)'));
   return L.join('\n');
 }
+// Unpaid = a client appointment that has finished but is not marked as paid
+const isUnpaid = (ev, now = new Date()) => !!(ev.work && !ev.work.paid && ev.end <= now && workTotals(ev.work).total > 0);
+const unpaidBadge = '<span class="badge-unpaid">Unpaid</span>';
 function invalidateCache() {
   monthCache.forEach((v, k) => staleMonths.set(k, v));
   monthCache.clear(); inflight.clear(); cacheGen++;
@@ -320,7 +441,6 @@ function invalidateCache() {
 
 /* ================= Apple Calendar style UI ================= */
 const CLIENT_COLOR = '#c2185b';
-const HOUR_H = 68;
 const IC = {
   chev: '<svg viewBox="0 0 12 20" class="chev"><path d="M10 2L2 10l8 8"/></svg>',
   plus: '<svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>',
@@ -344,7 +464,25 @@ function chosenColor(ev) {
   return cid;
 }
 const defaultColor = (ev) => (ev.work ? CLIENT_COLOR : calById(ev.calId).color);
-const evColor = (ev) => { const c = chosenColor(ev); return c ? GCOLORS[c][1] : defaultColor(ev); };
+// Colours are shown as stripes / dots next to black text. Pale ones (Banana, pastel calendar
+// colours) are darkened until they stand out against white (at least 3:1, WCAG non-text contrast).
+function lum(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex).trim()); if (!m) return null;
+  const v = [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+}
+const strongCache = {};
+function strong(hex, min = 3) {
+  const k = hex + min; if (strongCache[k]) return strongCache[k];
+  let m = /^#?([0-9a-f]{6})$/i.exec(String(hex).trim()); if (!m) return hex;
+  let rgb = [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)), out = '#' + m[1].toLowerCase();
+  for (let i = 0; i < 40 && 1.05 / (lum(out) + 0.05) < min; i++) {
+    rgb = rgb.map((c) => Math.round(c * 0.93));
+    out = '#' + rgb.map((c) => c.toString(16).padStart(2, '0')).join('');
+  }
+  return (strongCache[k] = out);
+}
+const evColor = (ev) => { const c = chosenColor(ev); return strong(c ? GCOLORS[c][1] : defaultColor(ev)); };
 const longDate = (d) => `${DAYS[d.getDay()]}, ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 
 /* ---------- shell ---------- */
@@ -535,7 +673,7 @@ function renderYear() {
     const cur = y === today.getFullYear() && m === today.getMonth();
     return `<button class="mini" data-m="${m}"><div class="mini-name${cur ? ' red' : ''}">${MONTHS[m].slice(0, 3)}</div><div class="mini-grid">${cells}</div></button>`;
   };
-  $('#view').innerHTML = `<div class="cal-page"><div class="large-title${y === today.getFullYear() ? ' red' : ''}">${y}</div>
+  $('#view').innerHTML = `<div class="cal-page"><h1 class="large-title${y === today.getFullYear() ? ' red' : ''}">${y}</h1>
     <div class="year-grid">${MONTHS.map((_, m) => mini(m)).join('')}</div></div>`;
   $$('.mini').forEach((b) => b.onclick = () => { viewMonth = new Date(y, +b.dataset.m, 1); calView = 'month'; window.scrollTo(0, 0); render(); });
   onSwipe($('#view .cal-page'), (dir) => { if (dir === 'left' || dir === 'up') viewYear++; else viewYear--; renderYear(); });
@@ -546,6 +684,88 @@ function dayCounts(list) {
   const cust = new Set(list.filter((e) => e.work).map((e) => custKey(e.work.customer) || e.id)).size;
   return { evN, cust };
 }
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const textSize = () => displayPrefs().textSize;
+// Labels inside the small month-grid squares get shorter as the text gets bigger
+function cellCounts(evN, cust) {
+  if (!evN) return '';
+  const ts = textSize();
+  const ev = ts === 'large' && evN < 10 ? plural(evN, 'event') : `${evN} ev`;
+  const cu = ts === 'huge' ? `${cust} cu` : `${cust} cust`;
+  return `<span class="cnt" aria-hidden="true">${ev}</span>${cust ? `<span class="cnt cust" aria-hidden="true">${cu}</span>` : ''}`;
+}
+const dayLabel = (dt) => `${DAYS[dt.getDay()]} ${dt.getDate()} ${MONTHS[dt.getMonth()]}`;
+const evTitle = (ev) => (ev.work ? (ev.work.customer || ev.title) : ev.title);
+const svcNames = (w) => w.services.map((s) => s.name).filter(Boolean).join(', ');
+function evAria(ev) {
+  const time = ev.allDay ? 'all day' : `${fmtTime(ev.start)} to ${fmtTime(ev.end)}`;
+  const bits = [evTitle(ev), time];
+  if (ev.work) { if (svcNames(ev.work)) bits.push(svcNames(ev.work)); bits.push(money(workTotals(ev.work).total)); if (isUnpaid(ev)) bits.push('unpaid'); }
+  else if (ev.location) bits.push(ev.location);
+  return bits.join(', ');
+}
+
+/* ---------- "Next appointment" card (top of the current month) ---------- */
+function nextAppt(now = new Date()) {
+  const lim = addDays(now, 7), seen = new Set(), out = [];
+  [[now.getFullYear(), now.getMonth()], [lim.getFullYear(), lim.getMonth()]].forEach(([y, m]) => {
+    (peekMonth(y, m) || []).forEach((e) => { if (!seen.has(e.id) && e.work && e.end > now && e.start < lim) { seen.add(e.id); out.push(e); } });
+  });
+  return out.sort((a, b) => a.start - b.start)[0] || null;
+}
+function relWhen(ev, now = new Date()) {
+  if (ev.start <= now) return `Now · until ${fmtTime(ev.end)}`;
+  const t = ev.allDay ? 'all day' : fmtTime(ev.start);
+  const mins = Math.round((ev.start - now) / 60000);
+  if (sameDay(ev.start, now)) {
+    if (mins < 60) return `Today ${t} · in ${mins} min`;
+    const h = Math.floor(mins / 60), mm = mins % 60;
+    return `Today ${t} · in ${h} h${mm ? ' ' + mm + ' min' : ''}`;
+  }
+  if (sameDay(ev.start, addDays(now, 1))) return `Tomorrow ${t}`;
+  return `${DAYS[ev.start.getDay()].slice(0, 3)} ${ev.start.getDate()} ${MONTHS[ev.start.getMonth()].slice(0, 3)} ${t}`;
+}
+const custOf = (w) => (w && S.customers[custKey(w.customer)]) || null;
+const phoneOf = (w) => (w.phone || (custOf(w) || {}).phone || '').trim();
+const telHref = (p) => 'tel:' + p.replace(/[^\d+]/g, '');
+function waHref(p) {
+  let d = p.replace(/\D/g, '');
+  if (!p.trim().startsWith('+') && d.length === 8) d = '65' + d;   // Singapore number without country code
+  return 'https://wa.me/' + d;
+}
+const IC_PHONE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>';
+const IC_WA = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1.3-4A8 8 0 1 1 8 18.7z"/><path d="M9 9.5c.3 2.3 2.2 4.2 4.5 4.5l1-1.2 1.8.8-.4 1.6c-3.5.3-7.2-3.4-6.9-6.9l1.6-.4.8 1.8z"/></svg>';
+function nextCardHtml() {
+  const ev = nextAppt();
+  if (!ev) return '<div id="next-card" hidden></div>';
+  const w = ev.work, ph = phoneOf(w), imp = (custOf(w) || {}).important;
+  const when = relWhen(ev);
+  return `<section id="next-card" class="next-card" style="--c:${esc(evColor(ev))}" aria-label="Next appointment">
+    <button class="nc-main" id="nc-open" aria-label="Next appointment: ${esc(evTitle(ev))}, ${esc(when)}${svcNames(w) ? ', ' + esc(svcNames(w)) : ''}. Open details">
+      <span class="nc-label">NEXT APPOINTMENT</span>
+      <span class="nc-when">${esc(when)}</span>
+      <span class="nc-name">${esc(evTitle(ev))}</span>
+      ${svcNames(w) ? `<span class="nc-svc">${esc(svcNames(w))}</span>` : ''}
+      ${imp ? `<span class="nc-imp">⚠ ${esc(imp)}</span>` : ''}
+      ${ph ? `<span class="nc-phone">${esc(ph)}</span>` : ''}
+    </button>
+    ${ph ? `<div class="nc-btns"><a class="nc-call" href="${esc(telHref(ph))}" aria-label="Call ${esc(evTitle(ev))}">${IC_PHONE}Call</a>
+      <a class="nc-wa" href="${esc(waHref(ph))}" target="_blank" rel="noopener" aria-label="WhatsApp ${esc(evTitle(ev))}">${IC_WA}WhatsApp</a></div>` : ''}
+  </section>`;
+}
+function bindNextCard() {
+  const b = $('#nc-open'); if (!b) return;
+  b.onclick = () => { const ev = nextAppt(); if (ev) openDetails(ev); };
+}
+function refreshNextCard() {
+  const el = $('#next-card'); if (!el) return;
+  const html = nextCardHtml();
+  if (el.outerHTML.replace(/\s+/g, ' ') === html.replace(/\s+/g, ' ')) return;
+  el.outerHTML = html; bindNextCard();
+}
+setInterval(() => {
+  if (document.visibilityState === 'visible' && typeof tab !== 'undefined' && tab === 'calendar' && calView === 'month') refreshNextCard();
+}, 60000);
 
 async function renderMonth() {
   const seq = ++renderSeq;
@@ -559,7 +779,12 @@ async function renderMonth() {
   }
   const shown = peekMonth(y, m), fresh = monthCache.has(`${y}-${m}`);
   let lastHtml = '';
+  const now0 = new Date(), cur = y === now0.getFullYear() && m === now0.getMonth();
   draw(shown || [], !shown);
+  if (cur) {   // the next 7 days may run into next month
+    const lim = addDays(now0, 7);
+    if (lim.getMonth() !== m) getMonthEvents(lim.getFullYear(), lim.getMonth()).then(() => { if (seq === renderSeq) refreshNextCard(); }).catch(() => {});
+  }
   if (!fresh) {
     try {
       const evs = await getMonthEvents(y, m);
@@ -571,36 +796,37 @@ async function renderMonth() {
   }
   function draw(evs, loading, failed) {
     const map = byDayMap(evs), today = ymd(new Date()), first = new Date(y, m, 1), n = new Date(y, m + 1, 0).getDate();
-    const cur = y === new Date().getFullYear() && m === new Date().getMonth();
     const sel = ymd(selDate);
     let cells = '';
-    for (let i = 0; i < first.getDay(); i++) cells += '<div class="mday empty"></div>';
+    for (let i = 0; i < first.getDay(); i++) cells += '<div class="mday empty" aria-hidden="true"></div>';
     for (let d = 1; d <= n; d++) {
-      const k = ymd(new Date(y, m, d)), list = map[k] || [];
+      const dt = new Date(y, m, d), k = ymd(dt), list = map[k] || [];
       const { evN, cust } = dayCounts(list);
-      const counts = evN ? `<span class="cnt">${evN}${evN >= 10 ? ' ev' : ` event${evN === 1 ? '' : 's'}`}</span>${cust ? `<span class="cnt cust">${cust} cust</span>` : ''}` : '';
-      cells += `<button class="mday${k === today ? ' today' : ''}${k === sel ? ' sel' : ''}" data-d="${k}">
-        <span class="n">${d}</span>${counts}</button>`;
+      const aria = `${dayLabel(dt)}, ${evN ? plural(evN, 'event') : 'no events'}${cust ? ', ' + plural(cust, 'customer') : ''}${k === today ? ', today' : ''}${k === sel ? ', selected. Tap again to open the day' : ''}`;
+      cells += `<button class="mday${k === today ? ' today' : ''}${k === sel ? ' sel' : ''}" data-d="${k}" aria-label="${esc(aria)}"${k === today ? ' aria-current="date"' : ''} aria-pressed="${k === sel}">
+        <span class="n" aria-hidden="true">${d}</span>${cellCounts(evN, cust)}</button>`;
     }
     const dayEvs = map[sel] || [];
     const { evN, cust } = dayCounts(dayEvs);
     const income = dayEvs.filter((e) => e.work).reduce((a, e) => a + workTotals(e.work).total, 0);
     const html = `<div class="cal-page">
-      <div class="month-sticky"><div class="large-title${cur ? ' red' : ''}">${MONTHS[m]}</div>
-      <div class="dow-row">${DOW1.map((d, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${d}</span>`).join('')}</div></div>
-      <div class="month-grid" id="mgrid">${cells}</div>
-      <div class="list-day-head"><span>${longDate(selDate)}</span>
-        <span class="muted small">${evN ? `${evN} event${evN === 1 ? '' : 's'}` : ''}${cust ? ` · ${cust} customer${cust === 1 ? '' : 's'}` : ''}${income ? ` · ${money(income)}` : ''}</span></div>
-      ${failed ? loadErrorHtml : loading ? '<div class="spinner"></div>' : listRows(dayEvs)}
+      ${cur ? nextCardHtml() : ''}
+      <div class="month-sticky"><h1 class="large-title${cur ? ' red' : ''}">${MONTHS[m]}</h1>
+      <div class="dow-row" aria-hidden="true">${DOW1.map((d, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${d}</span>`).join('')}</div></div>
+      <div class="month-grid" id="mgrid" role="group" aria-label="${MONTHS[m]} ${y}">${cells}</div>
+      <div class="list-day-head"><h2>${longDate(selDate)}</h2>
+        <span class="muted small">${evN ? plural(evN, 'event') : ''}${cust ? ` · ${plural(cust, 'customer')}` : ''}${income ? ` · ${money(income)}` : ''}</span></div>
+      ${failed ? loadErrorHtml : loading ? '<div class="spinner" role="status" aria-label="Loading"></div>' : listRows(dayEvs)}
       <div class="hint-line">Tap a selected day again to open it</div>
       </div>`;
     if (html === lastHtml) return; // nothing changed: avoid flicker
     lastHtml = html;
     $('#view').innerHTML = html;
-    bindRetry();
+    bindRetry(); bindNextCard();
     $$('.mday[data-d]').forEach((b) => b.onclick = () => {
       if (b.dataset.d === ymd(selDate)) { calView = 'day'; dayScrolled = null; window.scrollTo(0, 0); render(); return; }
       selDate = parseYmd(b.dataset.d); draw(evs, loading, failed);
+      const nb = $(`.mday[data-d="${b.dataset.d}"]`); if (nb) nb.focus({ preventScroll: true });
     });
     bindListRows($('#view'), dayEvs);
     onSwipe($('#mgrid'), (dir) => {
@@ -615,10 +841,10 @@ function listRows(evs) {
   return `<div class="list-rows">${evs.map((ev, i) => {
     const time = ev.allDay ? '<span>all-day</span>' : `<span>${fmtTime(ev.start)}</span><span class="muted">${fmtTime(ev.end)}</span>`;
     const t = ev.work ? workTotals(ev.work) : null;
-    const sub = ev.work ? [ev.work.services.map((s) => s.name).filter(Boolean).join(', '), ev.work.payment].filter(Boolean).join(' · ') : ev.location;
-    return `<button class="lrow" data-i="${i}"><span class="ltime">${time}</span><span class="lbar" style="background:${esc(evColor(ev))}"></span>
-      <span class="lbody"><span class="ltitle">${esc(ev.work ? (ev.work.customer || ev.title) : ev.title)}</span>${sub ? `<span class="lsub">${esc(sub)}</span>` : ''}</span>
-      ${t ? `<span class="amount">${money(t.total)}</span>` : ''}</button>`;
+    const sub = ev.work ? [svcNames(ev.work), ev.work.payment].filter(Boolean).join(' · ') : ev.location;
+    return `<button class="lrow" data-i="${i}" aria-label="${esc(evAria(ev))}"><span class="ltime" aria-hidden="true">${time}</span><span class="lbar" style="background:${esc(evColor(ev))}"></span>
+      <span class="lbody" aria-hidden="true"><span class="ltitle">${esc(evTitle(ev))}</span>${sub ? `<span class="lsub">${esc(sub)}</span>` : ''}${isUnpaid(ev) ? unpaidBadge : ''}</span>
+      ${t ? `<span class="amount" aria-hidden="true">${money(t.total)}</span>` : ''}</button>`;
   }).join('')}</div>`;
 }
 function bindListRows(root, evs) { $$('.lrow[data-i]', root).forEach((b) => b.onclick = () => openDetails(evs[+b.dataset.i])); }
@@ -655,7 +881,7 @@ function drawSchedule(months, lists, now) {
   let html = `<div class="cal-page sched"><button class="sched-more top" id="s-earlier">Show earlier</button>`;
   months.forEach((md, i) => {
     const map = byDayMap(lists[i]);
-    html += `<div class="smonth">${MONTHS[md.getMonth()]} ${md.getFullYear()}</div>`;
+    html += `<h2 class="smonth">${MONTHS[md.getMonth()]} ${md.getFullYear()}</h2>`;
     const n = new Date(md.getFullYear(), md.getMonth() + 1, 0).getDate();
     let any = false;
     for (let d = 1; d <= n; d++) {
@@ -668,10 +894,10 @@ function drawSchedule(months, lists, now) {
         const title = ev.work ? (ev.work.customer || ev.title) : ev.title;
         const time = ev.allDay ? 'All day' : `${fmtTime(ev.start)} – ${fmtTime(ev.end)}`;
         const extra = ev.work ? [ev.work.services.map((s) => s.name).filter(Boolean).join(', '), money(workTotals(ev.work).total)].filter(Boolean).join(' · ') : ev.location;
-        return `<button class="scard" data-a="${all.length - 1}" style="--c:${esc(evColor(ev))}"><b>${esc(title)}</b><span>${esc(time)}${extra ? ' · ' + esc(extra) : ''}</span></button>`;
+        return `<button class="scard" data-a="${all.length - 1}" style="--c:${esc(evColor(ev))}" aria-label="${esc(evAria(ev))}"><b>${esc(title)}</b><span>${esc(time)}${extra ? ' · ' + esc(extra) : ''}</span>${isUnpaid(ev) ? unpaidBadge : ''}</button>`;
       }).join('') : '<div class="snone">Nothing planned today</div>';
       html += `<div class="sday${isToday ? ' today' : ''}"${isToday ? ' id="s-today"' : ''}>
-        <button class="sdate" data-d="${k}"><span class="sdow">${DAYS[dt.getDay()].slice(0, 3)}</span><span class="snum">${d}</span></button>
+        <button class="sdate" data-d="${k}" aria-label="Open ${esc(dayLabel(dt))}"><span class="sdow">${DAYS[dt.getDay()].slice(0, 3)}</span><span class="snum">${d}</span></button>
         <div class="sevs">${cards}</div></div>`;
     }
     if (!any) html += '<div class="snone pad">No events</div>';
@@ -722,15 +948,16 @@ async function renderDay() {
     const ws = addDays(d, -d.getDay());
     const strip = [0, 1, 2, 3, 4, 5, 6].map((i) => {
       const x = addDays(ws, i), xk = ymd(x);
-      return `<button class="wday${xk === today ? ' today' : ''}${xk === k ? ' sel' : ''}" data-d="${xk}"><span class="n">${x.getDate()}</span>${(map[xk] || []).length ? '<i></i>' : '<i class="none"></i>'}</button>`;
+      const n = (map[xk] || []).length;
+      return `<button class="wday${xk === today ? ' today' : ''}${xk === k ? ' sel' : ''}" data-d="${xk}" aria-label="${esc(dayLabel(x) + ', ' + (n ? plural(n, 'event') : 'no events') + (xk === today ? ', today' : ''))}" aria-pressed="${xk === k}"><span class="n" aria-hidden="true">${x.getDate()}</span>${n ? '<i></i>' : '<i class="none"></i>'}</button>`;
     }).join('');
     const dayEvs = map[k] || [];
     const income = dayEvs.filter((e) => e.work).reduce((a, e) => a + workTotals(e.work).total, 0);
     const html = `<div class="cal-page day-page">
       <div class="day-sticky">
-        <div class="dow-row">${DOW1.map((x, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${x}</span>`).join('')}</div>
-        <div class="week-strip" id="wstrip">${strip}</div>
-        <div class="day-title">${longDate(d)}${income ? `<span class="amount">· ${money(income)}</span>` : ''}</div>
+        <div class="dow-row" aria-hidden="true">${DOW1.map((x, i) => `<span class="${i === 0 || i === 6 ? 'wkend' : ''}">${x}</span>`).join('')}</div>
+        <div class="week-strip" id="wstrip" role="group" aria-label="Week">${strip}</div>
+        <h1 class="day-title">${longDate(d)}${income ? `<span class="amount">· ${money(income)}</span>` : ''}</h1>
       </div>
       <div id="day-body">${failed ? loadErrorHtml : loading ? '<div class="spinner"></div>' : dayGrid(dayEvs, d)}</div>
     </div>`;
@@ -775,13 +1002,13 @@ function dayGrid(evs, d) {
   });
   if (cluster.length) flush();
   let hours = '';
-  for (let h = 0; h < 24; h++) hours += `<div class="hr" style="top:${h * HOUR_H}px"><span>${pad(h)}:00</span></div>`;
+  for (let h = 0; h < 24; h++) hours += `<div class="hr" style="top:${h * HOUR_H}px" aria-hidden="true"><span>${pad(h)}:00</span></div>`;
   const blocks = items.map((it) => {
-    const top = (it.s - ds) / 3600000 * HOUR_H, h = Math.max(22, (it.e - it.s) / 3600000 * HOUR_H - 2);
-    const ev = it.ev, c = evColor(ev), short = h < 48;
+    const k = HOUR_H / 68, top = (it.s - ds) / 3600000 * HOUR_H, h = Math.max(22 * k, (it.e - it.s) / 3600000 * HOUR_H - 2);
+    const ev = it.ev, c = evColor(ev), short = h < 48 * k;
     const title = ev.work ? (ev.work.customer || ev.title) : ev.title;
-    const extra = ev.work ? money(workTotals(ev.work).total) : (ev.location || '');
-    return `<button class="tev${short ? ' short' : ''}" data-i="${it.idx}" style="top:${top}px;height:${h}px;left:calc(${it.col} * (100% / ${it.cols}));width:calc(100% / ${it.cols} - 2px);--c:${esc(c)}">
+    const extra = ev.work ? money(workTotals(ev.work).total) + (isUnpaid(ev) ? ' · UNPAID' : '') : (ev.location || '');
+    return `<button class="tev${short ? ' short' : ''}" data-i="${it.idx}" aria-label="${esc(evAria(ev))}" style="top:${top}px;height:${h}px;left:calc(${it.col} * (100% / ${it.cols}));width:calc(100% / ${it.cols} - 2px);--c:${esc(c)}">
       <b>${esc(title)}</b>${short ? ` <span>${fmtTime(ev.start)}</span>` : `<span>${fmtTime(ev.start)} – ${fmtTime(ev.end)}</span>${extra ? `<span>${esc(extra)}</span>` : ''}`}</button>`;
   }).join('');
   let nowLine = '';
@@ -790,7 +1017,7 @@ function dayGrid(evs, d) {
     nowLine = `<div class="now" style="top:${top}px"><span>${fmtTime(now)}</span></div>`;
   }
   return `${allDay.length ? `<div class="allday"><span class="ad-label">all-day</span><div class="ad-list">${allDay.map((ev) =>
-    `<button class="adev" data-a="${evs.indexOf(ev)}" style="--c:${esc(evColor(ev))}">${esc(ev.work ? ev.work.customer || ev.title : ev.title)}</button>`).join('')}</div></div>` : ''}
+    `<button class="adev" data-a="${evs.indexOf(ev)}" aria-label="${esc(evAria(ev))}" style="--c:${esc(evColor(ev))}">${esc(ev.work ? ev.work.customer || ev.title : ev.title)}</button>`).join('')}</div></div>` : ''}
     <div class="tgrid" style="height:${24 * HOUR_H}px">${hours}<div class="tev-wrap" id="tevs">${blocks}</div>${nowLine}</div>`;
 }
 function bindGrid(evs, d) {
@@ -812,6 +1039,7 @@ function reminderLabel(r) {
   const f = REMINDERS.find(([v]) => v === Number(r));
   return f ? f[1] : 'None';
 }
+const evUrlOf = (calId, id) => `${CAL}/calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(id)}`;
 function openDetails(ev) {
   const cal = calById(ev.calId);
   let when;
@@ -822,22 +1050,30 @@ function openDetails(ev) {
     when = `${longDate(ev.start)}<br>from ${fmtTime(ev.start)} to ${fmtTime(ev.end)}`;
   } else when = `from ${fmtTime(ev.start)} ${longDate(ev.start)}<br>to ${fmtTime(ev.end)} ${longDate(ev.end)}`;
   const w = ev.work;
-  let client = '';
+  let client = '', banner = '';
   if (w) {
-    const t = workTotals(w);
-    client = `<div class="group-label">CLIENT</div><div class="group">
-      <div class="row"><span>Customer</span><span class="val">${esc(w.customer)}</span></div>
-      ${w.phone ? `<a class="row" href="tel:${esc(w.phone.replace(/\s/g, ''))}"><span>Phone</span><span class="val red">${esc(w.phone)}</span></a>` : ''}
+    const t = workTotals(w), c = custOf(w), ph = phoneOf(w);
+    if (c && c.important) banner = `<div class="imp-banner" role="note"><b>⚠ Important / allergies</b><span>${esc(c.important)}</span></div>`;
+    client = `<h2 class="group-label">CLIENT</h2><div class="group">
+      ${c ? `<button class="row" id="d-cust"><span>Customer</span><span class="val">${esc(w.customer)}${IC.chev.replace('class="chev"', 'class="chev fwd"')}</span></button>`
+        : `<div class="row"><span>Customer</span><span class="val">${esc(w.customer)}</span></div>`}
+      ${ph ? `<a class="row" href="${esc(telHref(ph))}"><span>Phone</span><span class="val red">${esc(ph)}</span></a>` : ''}
       ${w.services.map((s) => `<div class="row"><span>${esc(s.name || 'Service')}</span><span class="val">${money(s.price)}</span></div>`).join('')}
       ${w.products.map((p) => { const q = p.qty === '' || p.qty == null ? 1 : num(p.qty); return `<div class="row"><span>${esc(p.name || 'Product')} <span class="muted">× ${q}</span></span><span class="val">${money(q * num(p.price))}</span></div>`; }).join('')}
       <div class="row"><span>Payment</span><span class="val">${esc(w.payment || 'Not recorded')}</span></div>
-      <div class="row"><b>Total</b><b class="val total">${money(t.total)}</b></div></div>`;
+      <div class="row"><b>Total</b><b class="val total">${money(t.total)}</b></div>
+      ${ev.writable ? `<label class="row paid-row${w.paid ? ' on' : ''}"><span><b>Paid</b><span class="sub">${w.paid ? 'Payment received' : 'Not paid yet: tap to mark as paid'}</span></span>
+        <span class="switch"><input type="checkbox" id="d-paid" ${w.paid ? 'checked' : ''}><i></i></span></label>`
+        : `<div class="row"><span>Paid</span><span class="val">${w.paid ? 'Yes' : 'No'}</span></div>`}
+      </div>`;
   }
   const el = pushSheet(`
     <div class="sheet-nav"><button class="nav-back" data-close>${IC.chev}<span>Back</span></button><span></span>
       ${ev.writable ? '<button class="nav-txt" id="d-edit">Edit</button>' : '<span></span>'}</div>
     <div class="sheet-body">
-      <div class="ev-head"><h1>${esc(w ? (w.customer || ev.title) : ev.title)}</h1>
+      ${banner}
+      <div class="ev-head"><h1>${esc(evTitle(ev))}</h1>
+        ${isUnpaid(ev) ? unpaidBadge : ''}
         ${w && ev.title !== autoTitle(w.customer) ? `<div class="muted">${esc(ev.title)}</div>` : ''}
         ${ev.location ? `<div class="muted">${esc(ev.location)}</div>` : ''}
         <div class="when">${when}</div>
@@ -853,11 +1089,71 @@ function openDetails(ev) {
     </div>`);
   const ed = $('#d-edit', el); if (ed) ed.onclick = () => openEditor(ev);
   const del = $('#d-del', el); if (del) del.onclick = () => deleteEvent(ev).catch(handleErr);
+  const cu = $('#d-cust', el); if (cu) cu.onclick = () => openCustomer(custKey(w.customer)).catch(handleErr);
+  const pd = $('#d-paid', el);
+  if (pd) pd.onchange = () => {
+    pd.disabled = true;
+    setPaid(ev, pd.checked).then((nu) => {
+      // redraw this sheet with the updated appointment
+      const i = sheets.indexOf(el);
+      if (i >= 0) { sheets.splice(i, 1); el.remove(); if (!sheets.length) document.body.classList.remove('noscroll'); }
+      openDetailsInstant(nu);
+    }).catch((e) => { pd.checked = !pd.checked; pd.disabled = false; handleErr(e); });
+  };
 }
+// Re-open details without the slide-in animation (after a quick change such as Paid)
+function openDetailsInstant(ev) {
+  openDetails(ev);
+  const el = sheets[sheets.length - 1]; el.style.transition = 'none'; el.classList.add('open');
+  requestAnimationFrame(() => { el.style.transition = ''; });
+}
+// Write the client-appointment details (gbD...) back onto a full copy of the event
+function putWork(body, w, notes) {
+  const priv = { ...((body.extendedProperties && body.extendedProperties.private) || {}) };
+  const col = priv.gbCol;
+  Object.keys(priv).forEach((k) => { if (k.startsWith('gb')) delete priv[k]; });
+  Object.assign(priv, encodeWork(w));
+  if (col) priv.gbCol = col;
+  body.extendedProperties = { ...(body.extendedProperties || {}), private: priv };
+  body.description = (String(notes || '').trim() + MARK + workSummary(w)).trim();
+  return body;
+}
+async function setPaid(ev, paid) {
+  const url = evUrlOf(ev.calId, ev.id);
+  const body = await api(url);
+  const cur = normEvent(body, ev.calId);
+  if (!cur.work) throw new Error('This is not a client appointment');
+  const w = { ...cur.work, paid: !!paid };
+  const saved = await api(url, { method: 'PUT', json: putWork(body, w, cur.notes) });
+  invalidateCache(); applyLocal(ev.id, saved, ev.calId);
+  toast(paid ? 'Marked as paid' : 'Marked as not paid');
+  if (!sheets.length || tab !== 'calendar') render(); else renderBehind();
+  return normEvent(saved, ev.calId);
+}
+// Refresh the page under the open sheets (so it is up to date when she goes back)
+function renderBehind() { const y = window.scrollY; render(); window.scrollTo(0, y); }
+
 async function deleteEvent(ev) {
-  if (!confirm(`Delete “${ev.title}”?`)) return;
-  await api(`${CAL}/calendars/${encodeURIComponent(ev.calId)}/events/${encodeURIComponent(ev.id)}`, { method: 'DELETE' });
-  invalidateCache(); applyLocal(ev.id, null); closeAllSheets(); toast('Event deleted'); render();
+  const url = evUrlOf(ev.calId, ev.id);
+  // Keep a full copy so Undo can bring it back exactly (details, colour, reminders, guests)
+  let full = ev.raw;
+  try { full = await api(url); } catch (e) { if (e instanceof AuthPending) throw e; }
+  await api(url, { method: 'DELETE' });
+  invalidateCache(); applyLocal(ev.id, null); closeAllSheets(); render();
+  toast('Event deleted', 6000, { label: 'Undo', fn: () => undoDelete(ev.calId, full).catch(handleErr) });
+}
+async function undoDelete(calId, full) {
+  let saved;
+  try {   // a deleted event (or one day of a repeating event) is restored by marking it confirmed again
+    saved = await api(evUrlOf(calId, full.id), { method: 'PUT', json: { ...full, status: 'confirmed' } });
+  } catch (e) {
+    if (e instanceof AuthPending || full.recurringEventId) throw e;
+    const copy = { ...full };
+    ['id', 'etag', 'htmlLink', 'iCalUID', 'created', 'updated', 'creator', 'organizer', 'sequence', 'hangoutLink', 'conferenceData', 'status', 'kind'].forEach((k) => delete copy[k]);
+    saved = await api(`${CAL}/calendars/${encodeURIComponent(calId)}/events`, { method: 'POST', json: copy });
+  }
+  invalidateCache(); if (saved && saved.id) applyLocal(full.id, saved, calId);
+  toast('Event restored'); render();
 }
 
 /* ---------- event editor (iOS "New Event" sheet) ---------- */
@@ -877,7 +1173,7 @@ function blankForm(opts = {}) {
     endTime: `${pad(Math.floor(endM / 60))}:${pad(endM % 60)}`,
     location: '', notes: '', reminder: S.reminder, calId: workCalId(),
     customer: opts.customer || '', phone: opts.phone || '',
-    services: opts.work ? [{ name: '', price: '' }] : [], products: [], payment: '', color: ''
+    services: opts.work ? [{ name: '', price: '' }] : [], products: [], payment: '', paid: false, color: ''
   };
 }
 function formFromEvent(ev) {
@@ -890,7 +1186,7 @@ function formFromEvent(ev) {
     location: ev.location, notes: ev.notes, reminder: ev.reminder, calId: ev.calId,
     customer: w ? w.customer : '', phone: w ? w.phone : '',
     services: w ? w.services.map((s) => ({ ...s })) : [], products: w ? w.products.map((p) => ({ ...p })) : [],
-    payment: w ? w.payment : '', color: chosenColor(ev)
+    payment: w ? w.payment : '', paid: w ? !!w.paid : false, color: chosenColor(ev)
   };
 }
 const autoTitle = (customer) => `Facial – ${customer}`.trim();
@@ -902,6 +1198,9 @@ function openEditor(ev, opts) {
   editor = { ev: ev || null, form, el };
   drawEditor();
 }
+const toMin = (t) => { const [a, b] = String(t || '0:0').split(':').map(Number); return a * 60 + b; };
+const fromMin = (m) => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
+const MIC_TIP = '<div class="field-hint">Tip: tap the 🎤 on your keyboard to speak</div>';
 function drawEditor() {
   const { ev, form: f, el } = editor;
   const writable = cals.filter((c) => c.writable);
@@ -909,51 +1208,60 @@ function drawEditor() {
     (f.reminder === 'default' ? '<option value="default" selected>Google default</option>' : '');
   const dl = (id, list) => `<datalist id="${id}">${list.map((x) => `<option value="${esc(x.name)}">`).join('')}</datalist>`;
   const custList = Object.values(S.customers).filter((c) => c && c.name).sort((a, b) => String(a.name).localeCompare(String(b.name)));
-  const sw = (id, on) => `<span class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><i></i></span>`;
+  const sw = (id, on, label) => `<span class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}${label ? ` aria-label="${label}"` : ''}><i></i></span>`;
+  const chips = (key) => S[key].some((x) => x.name) ? `<div class="chips" id="${key}-chips" role="group" aria-label="Saved ${key}"><span class="chips-l">Tap to add:</span>${S[key].map((x, i) => !x.name ? '' :
+    `<button class="chip" data-i="${i}">${esc(x.name)}${x.price != null ? ` <b>${money(x.price)}</b>` : ''}${key === 'services' && x.duration ? ` <span>${x.duration} min</span>` : ''}</button>`).join('')}</div>` : '';
   el.innerHTML = `
-    <div class="sheet-nav"><button class="nav-txt" id="ed-cancel">Cancel</button><b>${ev ? 'Edit Event' : (f.work ? 'New Appointment' : 'New Event')}</b>
+    <div class="sheet-nav"><button class="nav-txt" id="ed-cancel">Cancel</button><h1 class="sheet-title">${ev ? 'Edit Event' : (f.work ? 'New Appointment' : 'New Event')}</h1>
       <button class="nav-txt bold" id="ed-save">${ev ? 'Done' : 'Add'}</button></div>
     <div class="sheet-body">
       ${ev && ev.recurring ? '<div class="foot-note">Repeating event: changes apply to this day only.</div>' : ''}
       <div class="group">
-        <input class="row-input" id="f-title" value="${esc(f.title)}" placeholder="${f.work ? 'Title (optional)' : 'Title'}" autocomplete="off">
-        <input class="row-input" id="f-loc" value="${esc(f.location)}" placeholder="Location" autocomplete="off">
+        <input class="row-input" id="f-title" value="${esc(f.title)}" placeholder="${f.work ? 'Title (optional)' : 'Title'}" aria-label="Title" autocomplete="off">
+        <input class="row-input" id="f-loc" value="${esc(f.location)}" placeholder="Location" aria-label="Location" autocomplete="off">
       </div>
       <div class="group"><label class="row"><span>Client appointment</span>${sw('f-work', f.work)}</label></div>
 
       <div id="work-fields" ${f.work ? '' : 'hidden'}>
-        <div class="group-label">CUSTOMER</div>
+        <h2 class="group-label">CUSTOMER</h2>
         <div class="group">
-          <input class="row-input" id="f-customer" list="dl-cust" value="${esc(f.customer)}" placeholder="Customer name" autocomplete="off">
-          <input class="row-input" id="f-phone" type="tel" value="${esc(f.phone)}" placeholder="Phone (optional)">
+          <input class="row-input" id="f-customer" list="dl-cust" value="${esc(f.customer)}" placeholder="Customer name" aria-label="Customer name" autocomplete="off">
+          <input class="row-input" id="f-phone" type="tel" value="${esc(f.phone)}" placeholder="Phone (optional)" aria-label="Phone">
         </div>${dl('dl-cust', custList)}
-        <div class="group-label">SERVICES</div>
-        <div class="group"><div id="svc-lines"></div><button class="row add-row" id="add-svc"><span class="pc">+</span>add service</button></div>${dl('dl-svc', S.services)}
-        <div class="group-label">PRODUCTS SOLD <span class="hint">qty × price each</span></div>
-        <div class="group"><div id="prod-lines"></div><button class="row add-row" id="add-prod"><span class="pc">+</span>add product</button></div>${dl('dl-prod', S.products)}
-        <div class="group-label">PAYMENT</div>
-        <div class="group"><div class="seg" id="pay">${PAY_METHODS.map((p) => `<button class="${f.payment === p ? 'on' : ''}" data-p="${p}">${p}</button>`).join('')}</div></div>
-        <div class="group"><div class="row"><b>Total</b><b class="val total" id="total">S$0.00</b></div></div>
+        ${MIC_TIP}
+        <div id="cust-imp"></div>
+        <h2 class="group-label">SERVICES</h2>
+        <div class="group"><div id="svc-lines"></div><button class="row add-row" id="add-svc"><span class="pc" aria-hidden="true">+</span>add service</button></div>
+        ${chips('services')}${dl('dl-svc', S.services)}
+        <h2 class="group-label">PRODUCTS SOLD</h2>
+        <div class="group"><div id="prod-lines"></div><button class="row add-row" id="add-prod"><span class="pc" aria-hidden="true">+</span>add product</button></div>
+        ${chips('products')}${dl('dl-prod', S.products)}
+        <h2 class="group-label">PAYMENT</h2>
+        <div class="group"><div class="seg" id="pay" role="group" aria-label="Payment method">${PAY_METHODS.map((p) => `<button class="${f.payment === p ? 'on' : ''}" data-p="${p}" aria-pressed="${f.payment === p}">${p}</button>`).join('')}</div>
+          <label class="row paid-row${f.paid ? ' on' : ''}" id="paid-row"><span><b>Paid</b><span class="sub" id="paid-sub">${f.paid ? 'Payment received' : 'Not paid yet'}</span></span>${sw('f-paid', f.paid)}</label></div>
+        <div class="group"><div class="row"><b>Total</b><b class="val total" id="total" aria-live="polite">S$0.00</b></div></div>
       </div>
 
       <div class="group">
         <label class="row"><span>All-day</span>${sw('f-allday', f.allDay)}</label>
-        <div class="row"><span>Starts</span><span class="dt"><input type="date" id="f-sdate" value="${f.startDate}"><input type="time" id="f-stime" value="${f.startTime}" ${f.allDay ? 'hidden' : ''}></span></div>
-        <div class="row"><span>Ends</span><span class="dt"><input type="date" id="f-edate" value="${f.endDate}"><input type="time" id="f-etime" value="${f.endTime}" ${f.allDay ? 'hidden' : ''}></span></div>
+        <div class="row"><span>Starts</span><span class="dt"><input type="date" id="f-sdate" value="${f.startDate}" aria-label="Start date"><input type="time" id="f-stime" value="${f.startTime}" aria-label="Start time" ${f.allDay ? 'hidden' : ''}></span></div>
+        <div class="row"><span>Ends</span><span class="dt"><input type="date" id="f-edate" value="${f.endDate}" aria-label="End date"><input type="time" id="f-etime" value="${f.endTime}" aria-label="End time" ${f.allDay ? 'hidden' : ''}></span></div>
       </div>
       <div class="group">
-        ${!ev && !f.work && writable.length > 1 ? `<div class="row"><span>Calendar</span><select class="row-select" id="f-cal">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === f.calId ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>` : ''}
-        <div class="row"><span>Alert</span><select class="row-select" id="f-rem">${remOpts}</select></div>
+        ${!ev && !f.work && writable.length > 1 ? `<div class="row"><label for="f-cal">Calendar</label><select class="row-select" id="f-cal">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === f.calId ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>` : ''}
+        <div class="row"><label for="f-rem">Alert</label><select class="row-select" id="f-rem">${remOpts}</select></div>
       </div>
-      <div class="group-label">COLOUR</div>
-      <div class="group"><div class="swatches" id="f-color">
-        <button class="sw def${!f.color ? ' on' : ''}" data-c="" style="--c:${f.work ? CLIENT_COLOR : esc(calById(f.calId).color)}" aria-label="Default"><span>Default</span></button>
-        ${Object.entries(GCOLORS).map(([id, [nm, hex]]) => `<button class="sw${String(f.color) === id ? ' on' : ''}" data-c="${id}" style="--c:${hex}" aria-label="${nm}"><span>${nm}</span></button>`).join('')}
+      <h2 class="group-label">COLOUR</h2>
+      <div class="group"><div class="swatches" id="f-color" role="group" aria-label="Colour">
+        <button class="sw def${!f.color ? ' on' : ''}" data-c="" style="--c:${esc(strong(f.work ? CLIENT_COLOR : calById(f.calId).color))}" aria-pressed="${!f.color}"><span>Default</span></button>
+        ${Object.entries(GCOLORS).map(([id, [nm, hex]]) => `<button class="sw${String(f.color) === id ? ' on' : ''}" data-c="${id}" style="--c:${strong(hex)}" aria-pressed="${String(f.color) === id}"><span>${nm}</span></button>`).join('')}
       </div></div>
-      <div class="group"><textarea class="row-input notes-in" id="f-notes" placeholder="Notes">${esc(f.notes)}</textarea></div>
+      <h2 class="group-label">NOTES</h2>
+      <div class="group"><textarea class="row-input notes-in" id="f-notes" placeholder="Notes" aria-label="Notes">${esc(f.notes)}</textarea></div>
+      ${MIC_TIP}
       ${ev ? '<div class="group"><button class="row center red" id="ed-del">Delete Event</button></div>' : ''}
     </div>`;
-  drawLines();
+  drawLines(); drawImportant();
   const bind = (id, key, evName = 'input', get = (x) => x.value) => {
     const x = $('#' + id, el); if (!x) return;
     x.addEventListener(evName, () => { f[key] = get(x); onFormChange(); });
@@ -963,11 +1271,13 @@ function drawEditor() {
   bind('f-rem', 'reminder', 'change', (x) => (x.value === 'default' ? 'default' : Number(x.value)));
   bind('f-cal', 'calId', 'change');
   const fcal = $('#f-cal', el);
-  if (fcal) fcal.addEventListener('change', () => { const d = $('#f-color .sw.def', el); if (d) d.style.setProperty('--c', calById(f.calId).color); });
-  $('#f-customer', el).addEventListener('change', () => {
+  if (fcal) fcal.addEventListener('change', () => { const d = $('#f-color .sw.def', el); if (d) d.style.setProperty('--c', strong(calById(f.calId).color)); });
+  const fillPhone = () => {
     const c = S.customers[custKey(f.customer)];
     if (c && c.phone && !f.phone) { f.phone = c.phone; $('#f-phone', el).value = c.phone; onFormChange(); }
-  });
+  };
+  $('#f-customer', el).addEventListener('change', fillPhone);
+  $('#f-customer', el).addEventListener('input', () => { drawImportant(); if (S.customers[custKey(f.customer)]) fillPhone(); });
   $('#f-sdate', el).addEventListener('change', (e) => {
     const old = parseYmd(f.startDate), nu = e.target.value; if (!nu) return;
     const span = Math.round((parseYmd(f.endDate) - old) / 864e5);
@@ -976,11 +1286,10 @@ function drawEditor() {
   });
   $('#f-stime', el).addEventListener('change', (e) => {
     const nu = e.target.value; if (!nu) return;
-    const toMin = (s) => { const [a, b] = s.split(':').map(Number); return a * 60 + b; };
     const dur = Math.max(15, toMin(f.endTime) - toMin(f.startTime));
     f.startTime = nu;
     const end = toMin(nu) + dur;
-    if (end < 24 * 60) { f.endTime = `${pad(Math.floor(end / 60))}:${pad(end % 60)}`; $('#f-etime', el).value = f.endTime; }
+    if (end < 24 * 60) { f.endTime = fromMin(end); $('#f-etime', el).value = f.endTime; }
     onFormChange();
   });
   $('#f-work', el).addEventListener('change', (e) => {
@@ -991,52 +1300,110 @@ function drawEditor() {
   $('#f-allday', el).addEventListener('change', (e) => {
     f.allDay = e.target.checked; $('#f-stime', el).hidden = f.allDay; $('#f-etime', el).hidden = f.allDay; onFormChange();
   });
+  $('#f-paid', el).addEventListener('change', (e) => {
+    f.paid = e.target.checked; $('#paid-row', el).classList.toggle('on', f.paid);
+    $('#paid-sub', el).textContent = f.paid ? 'Payment received' : 'Not paid yet'; onFormChange();
+  });
   $('#add-svc', el).onclick = () => { f.services.push({ name: '', price: '' }); drawLines(); onFormChange(); focusLast('#svc-lines', 2); };
   $('#add-prod', el).onclick = () => { f.products.push({ name: '', qty: 1, price: '' }); drawLines(); onFormChange(); focusLast('#prod-lines', 3); };
+  [['services', 'services-chips'], ['products', 'products-chips']].forEach(([key, id]) => {
+    const box = $('#' + id, el); if (!box) return;
+    box.onclick = (e) => {
+      const b = e.target.closest('.chip'); if (!b) return;
+      const p = S[key][+b.dataset.i]; if (!p) return;
+      let line = f[key].find((x) => !String(x.name || '').trim() && !String(x.price ?? '').trim());
+      if (!line) { line = key === 'products' ? { name: '', qty: 1, price: '' } : { name: '', price: '' }; f[key].push(line); }
+      line.name = p.name; line.price = p.price != null ? String(p.price) : ''; line.auto = true;
+      if (key === 'services') applyDurations();
+      drawLines(); onFormChange();
+      toast('Added ' + p.name, 1500);
+    };
+  });
   $('#pay', el).onclick = (e) => {
     const b = e.target.closest('[data-p]'); if (!b) return;
     f.payment = f.payment === b.dataset.p ? '' : b.dataset.p;
-    $$('#pay button', el).forEach((c) => c.classList.toggle('on', c.dataset.p === f.payment)); onFormChange();
+    $$('#pay button', el).forEach((c) => { c.classList.toggle('on', c.dataset.p === f.payment); c.setAttribute('aria-pressed', c.dataset.p === f.payment); }); onFormChange();
   };
   $('#f-color', el).onclick = (e) => {
     const b = e.target.closest('[data-c]'); if (!b) return;
     f.color = b.dataset.c;
-    $$('#f-color .sw', el).forEach((x) => x.classList.toggle('on', x === b)); onFormChange();
+    $$('#f-color .sw', el).forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); }); onFormChange();
   };
   $('#ed-cancel', el).onclick = () => popSheet();
   $('#ed-save', el).onclick = () => saveEvent().catch((e) => { $('#ed-save', el).disabled = false; handleErr(e); });
   const del = $('#ed-del', el); if (del) del.onclick = () => deleteEvent(ev).catch(handleErr);
   updateTotal();
 }
+// Red "Important / allergies" box when the chosen customer has one
+function drawImportant() {
+  const box = editor && $('#cust-imp', editor.el); if (!box) return;
+  const c = S.customers[custKey(editor.form.customer)];
+  box.innerHTML = c && c.important ? `<div class="imp-banner" role="note"><b>⚠ Important / allergies</b><span>${esc(c.important)}</span></div>` : '';
+}
+// End time follows the length of the chosen services (from her presets)
+function applyDurations() {
+  const f = editor.form; if (f.allDay) return;
+  let total = 0, any = false;
+  f.services.forEach((s) => { const p = findPreset('services', s.name); if (p) { total += Number(p.duration) || 60; any = true; } });
+  if (!any) return;
+  const end = toMin(f.startTime) + total;
+  if (end >= 24 * 60) return;
+  f.endTime = fromMin(end); f.endDate = f.startDate;
+  const et = $('#f-etime', editor.el), ed = $('#f-edate', editor.el);
+  if (et) et.value = f.endTime; if (ed) ed.value = f.endDate;
+}
 function focusLast(sel, per) { const ins = $$(sel + ' input', editor.el); if (ins.length) ins[ins.length - per].focus(); }
 function drawLines() {
   const f = editor.form, el = editor.el;
   $('#svc-lines', el).innerHTML = f.services.map((s, i) => `
-    <div class="line" data-i="${i}"><button class="minus" data-x aria-label="Remove">−</button>
-      <input data-k="name" list="dl-svc" placeholder="Service, e.g. Hydrating facial" value="${esc(s.name)}" autocomplete="off">
-      <input data-k="price" class="amt" inputmode="decimal" placeholder="${priceHint('services', s.name)}" value="${esc(s.price)}"></div>`).join('');
+    <div class="line" data-i="${i}"><button class="minus" data-x aria-label="Remove service ${esc(s.name || i + 1)}">−</button>
+      <input data-k="name" list="dl-svc" placeholder="Service, e.g. Hydrating facial" aria-label="Service ${i + 1} name" value="${esc(s.name)}" autocomplete="off">
+      <input data-k="price" class="amt" inputmode="decimal" placeholder="${priceHint('services', s.name)}" aria-label="Service ${i + 1} price in dollars" value="${esc(s.price)}"></div>`).join('');
   $('#prod-lines', el).innerHTML = f.products.map((p, i) => `
-    <div class="line" data-i="${i}"><button class="minus" data-x aria-label="Remove">−</button>
-      <input data-k="name" list="dl-prod" placeholder="Product" value="${esc(p.name)}" autocomplete="off">
-      <input data-k="qty" class="qty" inputmode="numeric" value="${esc(p.qty)}" aria-label="Quantity">
-      <input data-k="price" class="amt" inputmode="decimal" placeholder="${priceHint('products', p.name)}" value="${esc(p.price)}"></div>`).join('');
+    <div class="line pline" data-i="${i}"><button class="minus" data-x aria-label="Remove product ${esc(p.name || i + 1)}">−</button>
+      <input data-k="name" list="dl-prod" placeholder="Product" aria-label="Product ${i + 1} name" value="${esc(p.name)}" autocomplete="off">
+      <div class="pl-2"><span class="stepper"><button class="step" data-step="-1" aria-label="Fewer">−</button>
+        <input data-k="qty" class="qty" inputmode="numeric" value="${esc(p.qty)}" aria-label="Product ${i + 1} quantity"><button class="step" data-step="1" aria-label="More">+</button></span>
+        <span class="times" aria-hidden="true">×</span>
+        <input data-k="price" class="amt" inputmode="decimal" placeholder="${priceHint('products', p.name)}" aria-label="Product ${i + 1} price each in dollars" value="${esc(p.price)}"></div></div>`).join('');
   [['#svc-lines', 'services'], ['#prod-lines', 'products']].forEach(([sel, key]) => {
     const root = $(sel, el);
     root.oninput = (e) => {
       const row = e.target.closest('[data-i]'); if (!row || !e.target.dataset.k) return;
-      f[key][+row.dataset.i][e.target.dataset.k] = e.target.value;
-      if (e.target.dataset.k === 'name') row.querySelector('[data-k=price]').placeholder = priceHint(key, e.target.value);
+      const line = f[key][+row.dataset.i], k = e.target.dataset.k;
+      const wasPreset = k === 'name' && !!findPreset(key, line.name);
+      line[k] = e.target.value;
+      if (k === 'price') line.auto = false;
+      if (k === 'name') {
+        row.querySelector('[data-k=price]').placeholder = priceHint(key, e.target.value);
+        const p = findPreset(key, e.target.value);
+        // Picking one of her saved services/products fills in its price (she can still change it)
+        if (p && !wasPreset) {
+          if (p.price != null && (String(line.price ?? '').trim() === '' || line.auto)) {
+            line.price = String(p.price); line.auto = true; row.querySelector('[data-k=price]').value = line.price;
+          }
+          if (key === 'services') applyDurations();
+        }
+      }
       onFormChange();
     };
     root.onclick = (e) => {
+      const st = e.target.closest('[data-step]');
+      if (st) {
+        const row = st.closest('[data-i]'), line = f[key][+row.dataset.i];
+        line.qty = Math.max(1, (line.qty === '' || line.qty == null ? 1 : num(line.qty)) + Number(st.dataset.step));
+        row.querySelector('[data-k=qty]').value = line.qty; onFormChange(); return;
+      }
       if (!e.target.closest('[data-x]')) return;
       f[key].splice(+e.target.closest('[data-i]').dataset.i, 1); drawLines(); onFormChange();
     };
   });
 }
 function priceHint(list, name) {
-  const it = S[list].find((x) => x.name.toLowerCase() === String(name || '').trim().toLowerCase());
-  return it && it.lastPrice != null ? 'Last ' + it.lastPrice : 'S$';
+  const it = findPreset(list, name);
+  if (!it) return 'S$';
+  const v = it.price != null ? it.price : it.lastPrice;
+  return v != null ? 'S$' + v : 'S$';
 }
 function onFormChange() { updateTotal(); saveDraftIfOpen(); }
 function updateTotal() {
@@ -1045,7 +1412,7 @@ function updateTotal() {
 }
 function cleanWork(f) {
   return {
-    customer: String(f.customer || '').trim(), phone: String(f.phone || '').trim(), payment: f.payment || '',
+    customer: String(f.customer || '').trim(), phone: String(f.phone || '').trim(), payment: f.payment || '', paid: !!f.paid,
     services: f.services.filter((s) => String(s.name).trim() || String(s.price).trim()).map((s) => ({ name: String(s.name).trim(), price: num(s.price) })),
     products: f.products.filter((p) => String(p.name).trim() || String(p.price).trim()).map((p) => ({ name: String(p.name).trim(), qty: p.qty === '' ? 1 : num(p.qty), price: num(p.price) }))
   };
@@ -1117,7 +1484,7 @@ async function saveEvent() {
   if (w) {
     w.services.forEach((s) => rememberItem('services', s.name, s.price));
     w.products.forEach((p) => rememberItem('products', p.name, p.price));
-    rememberCustomer(w.customer, w.phone, f.startDate);
+    rememberCustomer(w.customer, w.phone, f.startDate <= ymd(new Date()) ? f.startDate : null);
     saveSettings();
   }
   invalidateCache();
@@ -1137,8 +1504,8 @@ function renderCustomers() {
   setNav('', iconBtn('plus', 'nav-add'));
   $('#nav-add').onclick = () => openEditor(null, { work: true, date: ymd(new Date()) });
   const list = Object.entries(S.customers).filter(([, c]) => c && c.name).sort((a, b) => String(a[1].name).localeCompare(String(b[1].name)));
-  $('#view').innerHTML = `<div class="page"><div class="large-title">Customers</div>
-    <input class="searchbar" id="c-search" type="search" placeholder="Search" value="${esc(custSearch)}">
+  $('#view').innerHTML = `<div class="page"><h1 class="large-title">Customers</h1>
+    <input class="searchbar" id="c-search" type="search" placeholder="Search" aria-label="Search customers" value="${esc(custSearch)}">
     <div id="c-list"></div></div>`;
   const draw = () => {
     const q = custSearch.trim().toLowerCase();
@@ -1146,53 +1513,80 @@ function renderCustomers() {
     if (!rows.length) { $('#c-list').innerHTML = `<div class="empty">${list.length ? 'No results' : 'Customers appear here after you add a client appointment.'}</div>`; return; }
     const groups = {};
     rows.forEach(([k, c]) => { const ch = String(c.name).charAt(0); const L = /[a-z]/i.test(ch) ? ch.toUpperCase() : '#'; (groups[L] = groups[L] || []).push([k, c]); });
-    $('#c-list').innerHTML = Object.keys(groups).sort().map((L) => `<div class="group-label">${L}</div><div class="group">${groups[L].map(([k, c]) =>
-      `<button class="row" data-k="${esc(k)}"><span>${esc(c.name)}</span><span class="val muted small">${c.lastVisit ? fmtShort(parseYmd(c.lastVisit)) : ''}</span></button>`).join('')}</div>`).join('') +
+    $('#c-list').innerHTML = Object.keys(groups).sort().map((L) => `<h2 class="group-label">${L}</h2><div class="group">${groups[L].map(([k, c]) =>
+      `<button class="row" data-k="${esc(k)}"><span>${esc(c.name)}${c.important ? ' <span class="imp-dot" aria-label="has important notes">⚠</span>' : ''}</span><span class="val muted small">${c.lastVisit ? fmtShort(parseYmd(c.lastVisit)) : ''}</span></button>`).join('')}</div>`).join('') +
       `<div class="foot-note">${rows.length} customer${rows.length === 1 ? '' : 's'}</div>`;
     $$('#c-list [data-k]').forEach((b) => b.onclick = () => openCustomer(b.dataset.k).catch(handleErr));
   };
   $('#c-search').oninput = (e) => { custSearch = e.target.value; draw(); };
   draw();
 }
-async function openCustomer(key) {
-  const c = S.customers[key] || { name: key, phone: '', notes: '' };
-  const el = pushSheet(`<div class="sheet-nav"><button class="nav-back" data-close>${IC.chev}<span>Customers</span></button><span></span><span></span></div>
-    <div class="sheet-body" id="cu-body"><div class="spinner"></div></div>`);
-  el.classList.add('grouped');
-  const evs = (await workEvents()).filter((e) => custKey(e.work.customer) === key);
-  if (!sheets.includes(el)) return;
-  const past = evs.filter((e) => e.start <= new Date());
+function agoText(d, now = new Date()) {
+  const days = Math.round((midnight(now) - midnight(d)) / 864e5);
+  if (days <= 0) return 'today';
+  if (days === 1) return 'yesterday';
+  if (days < 14) return days + ' days ago';
+  if (days < 60) return Math.round(days / 7) + ' weeks ago';
+  if (days < 365) return Math.round(days / 30.4) + ' months ago';
+  const y = Math.floor(days / 365);
+  return y === 1 ? 'over a year ago' : y + ' years ago';
+}
+function custStats(evs, now = new Date()) {
+  const past = evs.filter((e) => e.start <= now), upcoming = evs.filter((e) => e.start > now);
   const total = past.reduce((a, e) => a + workTotals(e.work).total, 0);
+  return { past, upcoming, total, first: past[0] ? past[0].start : null, last: past.length ? past[past.length - 1].start : null };
+}
+async function openCustomer(key) {
+  const c = S.customers[key] || { name: key, phone: '', notes: '', important: '' };
+  const el = pushSheet(`<div class="sheet-nav"><button class="nav-back" data-close>${IC.chev}<span>${tab === 'customers' ? 'Customers' : 'Back'}</span></button><span></span><span></span></div>
+    <div class="sheet-body" id="cu-body"><div class="spinner" role="status" aria-label="Loading"></div></div>`);
+  el.classList.add('grouped');
+  const evs = (await workEvents()).filter((e) => custKey(e.work.customer) === key).sort((a, b) => a.start - b.start);
+  if (!sheets.includes(el)) return;
+  const st = custStats(evs), { past, upcoming, total } = st;
   const prodCount = {};
   past.forEach((e) => e.work.products.forEach((p) => { if (p.name) prodCount[p.name] = (prodCount[p.name] || 0) + (num(p.qty) || 1); }));
   const topProds = Object.entries(prodCount).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  const list = [...evs].reverse();
+  const visits = [...past].reverse();
+  const row = (e, i, kind) => `<button class="row" data-${kind}="${i}" aria-label="${esc(longDate(e.start) + ', ' + evAria(e))}"><span>${fmtShort(e.start)} ${e.start.getFullYear()}${kind === 'u' && !e.allDay ? ' · ' + fmtTime(e.start) : ''}<span class="sub">${esc(svcNames(e.work) || e.title)}${e.work.products.length ? ' + ' + e.work.products.length + ' product(s)' : ''}</span>${isUnpaid(e) ? unpaidBadge : ''}</span>
+      <span class="val">${money(workTotals(e.work).total)}</span></button>`;
+  const ph = c.phone || '';
   $('#cu-body', el).innerHTML = `
-    <div class="contact-head"><div class="big-avatar">${esc(c.name.charAt(0).toUpperCase())}</div><h1>${esc(c.name)}</h1>
+    <div class="contact-head"><div class="big-avatar" aria-hidden="true">${esc(c.name.charAt(0).toUpperCase())}</div><h1>${esc(c.name)}</h1>
+      ${st.last ? `<div class="last-visit">Last visit ${agoText(st.last)}</div>` : ''}
       <div class="actions">
-        <button class="action" id="cu-book"><span>${IC.plus}</span>book</button>
-        ${c.phone ? `<a class="action" href="tel:${esc(c.phone.replace(/\s/g, ''))}"><span><svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg></span>call</a>` : ''}
+        <button class="action" id="cu-book"><span aria-hidden="true">${IC.plus}</span>book</button>
+        ${ph ? `<a class="action" href="${esc(telHref(ph))}"><span>${IC_PHONE}</span>call</a>
+        <a class="action" href="${esc(waHref(ph))}" target="_blank" rel="noopener"><span>${IC_WA}</span>WhatsApp</a>` : ''}
       </div></div>
+    <h2 class="group-label imp-label">IMPORTANT / ALLERGIES</h2>
+    <div class="group imp-group"><textarea class="row-input imp-in" id="cu-imp" placeholder="e.g. Allergic to nuts, pregnant, sensitive skin" aria-label="Important or allergies">${esc(c.important || '')}</textarea></div>
+    <div class="foot-note">Shown in red on her appointments.</div>
     <div class="group">
-      <div class="row"><span>Visits</span><span class="val">${past.length}</span></div>
+      <div class="row"><span>Visits</span><span class="val">${past.length}${upcoming.length ? `<span class="muted small">· ${upcoming.length} upcoming</span>` : ''}</span></div>
       <div class="row"><span>Total spent</span><span class="val">${money(total)}</span></div>
       <div class="row"><span>Average per visit</span><span class="val">${money(past.length ? total / past.length : 0)}</span></div>
-      <div class="row"><span>First visit</span><span class="val">${past.length ? fmtShort(past[0].start) + ' ' + past[0].start.getFullYear() : '–'}</span></div>
+      <div class="row"><span>First visit</span><span class="val">${st.first ? fmtShort(st.first) + ' ' + st.first.getFullYear() : '–'}</span></div>
+      <div class="row"><span>Last visit</span><span class="val">${st.last ? fmtShort(st.last) + ' ' + st.last.getFullYear() : '–'}</span></div>
     </div>
-    <div class="group"><input class="row-input" id="cu-phone" type="tel" value="${esc(c.phone || '')}" placeholder="Phone"></div>
-    <div class="group-label">NOTES</div>
-    <div class="group"><textarea class="row-input notes-in" id="cu-notes" placeholder="Skin type, allergies, preferences">${esc(c.notes || '')}</textarea></div>
-    ${topProds.length ? `<div class="group-label">PRODUCTS BOUGHT</div><div class="group">${topProds.map(([n, q]) => `<div class="row"><span>${esc(n)}</span><span class="val">× ${q}</span></div>`).join('')}</div>` : ''}
-    <div class="group-label">VISITS</div>
-    <div class="group">${list.length ? list.map((e, i) => `<button class="row" data-i="${i}"><span>${fmtShort(e.start)} ${e.start.getFullYear()}<span class="sub">${esc(e.work.services.map((s) => s.name).filter(Boolean).join(', ') || e.title)}${e.work.products.length ? ' + ' + e.work.products.length + ' product(s)' : ''}</span></span>
-      <span class="val">${money(workTotals(e.work).total)}</span></button>`).join('') : '<div class="row muted">No visits yet</div>'}</div>`;
+    <div class="group"><input class="row-input" id="cu-phone" type="tel" value="${esc(ph)}" placeholder="Phone" aria-label="Phone"></div>
+    <h2 class="group-label">NOTES</h2>
+    <div class="group"><textarea class="row-input notes-in" id="cu-notes" placeholder="Skin type, preferences" aria-label="Notes">${esc(c.notes || '')}</textarea></div>
+    ${MIC_TIP}
+    ${upcoming.length ? `<h2 class="group-label">UPCOMING</h2><div class="group">${upcoming.map((e, i) => row(e, i, 'u')).join('')}</div>` : ''}
+    ${topProds.length ? `<h2 class="group-label">PRODUCTS BOUGHT</h2><div class="group">${topProds.map(([n, q]) => `<div class="row"><span>${esc(n)}</span><span class="val">× ${q}</span></div>`).join('')}</div>` : ''}
+    <h2 class="group-label">VISITS</h2>
+    <div class="group">${visits.length ? visits.map((e, i) => row(e, i, 'i')).join('') : '<div class="row muted">No visits yet</div>'}</div>`;
   const saveC = () => {
     if (!S.customers[key]) S.customers[key] = { name: c.name, lastVisit: null };
-    S.customers[key].phone = $('#cu-phone', el).value.trim(); S.customers[key].notes = $('#cu-notes', el).value; saveSettings();
+    const o = S.customers[key];
+    o.phone = $('#cu-phone', el).value.trim(); o.notes = $('#cu-notes', el).value; o.important = $('#cu-imp', el).value.trim();
+    saveSettings();
   };
-  $('#cu-phone', el).onchange = saveC; $('#cu-notes', el).onchange = saveC;
+  ['#cu-phone', '#cu-notes', '#cu-imp'].forEach((id) => { $(id, el).onchange = saveC; });
   $('#cu-book', el).onclick = () => { saveC(); openEditor(null, { work: true, customer: c.name, phone: $('#cu-phone', el).value.trim(), date: ymd(new Date()) }); };
-  $$('#cu-body [data-i]', el).forEach((b) => b.onclick = () => openDetails(list[+b.dataset.i]));
+  $$('#cu-body [data-i]', el).forEach((b) => b.onclick = () => openDetails(visits[+b.dataset.i]));
+  $$('#cu-body [data-u]', el).forEach((b) => b.onclick = () => openDetails(upcoming[+b.dataset.u]));
 }
 /* ---------- Reports ---------- */
 let rep = { from: null, to: null, preset: 'thisMonth', data: null, auto: false };
@@ -1222,7 +1616,8 @@ function renderReports() {
   if (!rep.from) { const [a, b] = presetRange('thisMonth'); rep.from = ymd(a); rep.to = ymd(b); }
   const view = $('#view');
   const presets = [['thisMonth', 'This Month'], ['lastMonth', 'Last Month'], ['last30', '30 Days'], ['thisYear', 'This Year']];
-  view.innerHTML = `<div class="page"><div class="large-title">Reports</div>
+  view.innerHTML = `<div class="page"><h1 class="large-title">Reports</h1>
+    <div id="r-unpaid"></div>
     <div class="segmented">${presets.map(([k, l]) => `<button class="${rep.preset === k ? 'on' : ''}" data-p="${k}">${l}</button>`).join('')}</div>
     <div class="group">
       <div class="row"><span>From</span><input class="row-date" type="date" id="r-from" value="${rep.from}"></div>
@@ -1239,6 +1634,21 @@ function renderReports() {
   $('#r-go').onclick = () => runReport().catch(handleErr);
   if (rep.data) drawReport(rep.data);
   else if (rep.auto) { rep.auto = false; runReport().catch(handleErr); }
+  drawUnpaid().catch(handleErr);
+}
+// Money still owed: finished client appointments not marked as paid (any date)
+async function drawUnpaid() {
+  const box = $('#r-unpaid'); if (!box) return;
+  if (!workHist) box.innerHTML = '<div class="spinner" role="status" aria-label="Loading"></div>';
+  const list = (await workEvents()).filter((e) => isUnpaid(e)).sort((a, b) => b.start - a.start);
+  if (tab !== 'reports' || !$('#r-unpaid')) return;
+  const owed = list.reduce((a, e) => a + workTotals(e.work).total, 0);
+  box.innerHTML = `<h2 class="group-label">UNPAID (ALL DATES)</h2>
+    <div class="card unpaid-card">
+      <div class="unpaid-total"><span>${list.length ? plural(list.length, 'appointment') + ' not paid' : 'Nothing owed'}</span><b>${money(owed)}</b></div>
+      ${list.map((e, i) => `<button class="urow" data-u="${i}" aria-label="${esc(longDate(e.start) + ', ' + evAria(e))}"><span><b>${esc(evTitle(e))}</b><span class="sub">${fmtShort(e.start)} ${e.start.getFullYear()}${svcNames(e.work) ? ' · ' + esc(svcNames(e.work)) : ''}</span></span><b class="amount">${money(workTotals(e.work).total)}</b></button>`).join('')}
+    </div>`;
+  $$('#r-unpaid [data-u]').forEach((b) => b.onclick = () => openDetails(list[+b.dataset.u]));
 }
 async function runReport() {
   if (!rep.from || !rep.to || rep.to < rep.from) { toast('Please choose a valid date range'); return; }
@@ -1254,7 +1664,7 @@ function computeReport(all, start, end) {
   all.forEach((e) => { const k = custKey(e.work.customer); if (!firstVisit[k] || e.start < firstVisit[k]) firstVisit[k] = e.start; });
   const evs = all.filter((e) => e.start >= start && e.start < end).sort((a, b) => a.start - b.start);
   const R = { from: start, to: addDays(end, -1), appts: evs.length, svc: 0, prod: 0, total: 0, units: 0,
-    customers: new Set(), newCust: new Set(), pay: {}, products: {}, services: {}, cust: {}, dow: Array(7).fill(0), dowCount: Array(7).fill(0), rows: [], buckets: [] };
+    customers: new Set(), newCust: new Set(), pay: {}, products: {}, services: {}, cust: {}, dow: Array(7).fill(0), dowCount: Array(7).fill(0), rows: [], buckets: [], unpaid: 0, unpaidN: 0 };
   evs.forEach((e) => {
     const w = e.work, t = workTotals(w), k = custKey(w.customer);
     R.svc += t.svc; R.prod += t.prod; R.total += t.total; R.units += t.units;
@@ -1266,7 +1676,8 @@ function computeReport(all, start, end) {
     w.services.forEach((s) => { const n = s.name || 'Unnamed service'; R.services[n] = R.services[n] || { q: 0, v: 0 }; R.services[n].q += 1; R.services[n].v += num(s.price); });
     R.cust[k] = R.cust[k] || { name: w.customer, n: 0, v: 0 }; R.cust[k].n++; R.cust[k].v += t.total;
     R.dow[e.start.getDay()] += t.total; R.dowCount[e.start.getDay()]++;
-    R.rows.push({ date: e.start, allDay: e.allDay, customer: w.customer, services: w.services.map((s) => s.name).filter(Boolean).join(', '),
+    if (isUnpaid(e)) { R.unpaid += t.total; R.unpaidN++; }
+    R.rows.push({ date: e.start, allDay: e.allDay, customer: w.customer, paid: w.paid, unpaid: isUnpaid(e), services: w.services.map((s) => s.name).filter(Boolean).join(', '),
       products: w.products.map((p) => `${p.name} ×${p.qty === '' || p.qty == null ? 1 : num(p.qty)}`).join(', '), svc: t.svc, prod: t.prod, total: t.total, payment: w.payment || '' });
   });
   // chart buckets
@@ -1322,6 +1733,7 @@ function drawReport(R) {
       <div class="kpi"><div class="l">Returning customers</div><div class="v">${R.nCust - R.nNew}</div></div>
       <div class="kpi"><div class="l">Average per appointment</div><div class="v">${money(R.total / R.appts)}</div></div>
       <div class="kpi"><div class="l">Products sold</div><div class="v">${+R.units.toFixed(2)}</div></div>
+      <div class="kpi wide${R.unpaid ? ' warn' : ''}"><div class="l">Unpaid</div><div class="v">${money(R.unpaid)}</div></div>
     </div>
     <div class="card chart"><h3>Income by ${R.mode}</h3>${chartSvg(R)}</div>
     <div class="card"><h3>Payment methods</h3>${hbars(Object.entries(R.pay).sort((a, b) => b[1] - a[1]), money)}</div>
@@ -1331,7 +1743,7 @@ function drawReport(R) {
     <div class="card"><h3>Busiest days</h3>${hbars(busiest.map(([d, v, c]) => [d, v, c + ' appt']), money)}</div>
     <div class="card"><h3>Appointments</h3><div style="overflow-x:auto"><table class="t">
       <tr><th>Date</th><th>Customer</th><th class="r">Total</th><th>Paid</th></tr>
-      ${R.rows.map((r) => `<tr><td>${fmtShort(r.date)}</td><td>${esc(r.customer)}<div class="muted small">${esc([r.services, r.products].filter(Boolean).join(' + '))}</div></td><td class="r">${money(r.total)}</td><td>${esc(r.payment)}</td></tr>`).join('')}
+      ${R.rows.map((r) => `<tr><td>${fmtShort(r.date)}</td><td>${esc(r.customer)}<div class="muted small">${esc([r.services, r.products].filter(Boolean).join(' + '))}</div></td><td class="r">${money(r.total)}</td><td>${esc(r.payment)}${r.unpaid ? unpaidBadge : ''}</td></tr>`).join('')}
     </table></div></div>
     <div class="two"><button class="btn primary" id="x-pdf">Export PDF</button><button class="btn primary" id="x-xlsx">Export Excel</button></div>`;
   $('#x-pdf').onclick = () => exportPdf(R).catch(handleErr);
@@ -1374,7 +1786,7 @@ async function exportPdf(R) {
   doc.autoTable({ startY: 88, head: [['Summary', '']], headStyles: head, theme: 'grid', columnStyles: { 1: { halign: 'right' } }, body: [
     ['Total income', money(R.total)], ['Services', money(R.svc)], ['Product sales', money(R.prod)],
     ['Appointments', R.appts], ['Customers', R.nCust], ['New customers', R.nNew], ['Returning customers', R.nCust - R.nNew],
-    ['Average per appointment', money(R.total / R.appts)], ['Products sold (units)', +R.units.toFixed(2)]] });
+    ['Average per appointment', money(R.total / R.appts)], ['Products sold (units)', +R.units.toFixed(2)], ['Unpaid', money(R.unpaid)]] });
   doc.autoTable({ head: [['Payment method', 'Amount']], headStyles: head, columnStyles: { 1: { halign: 'right' } },
     body: Object.entries(R.pay).sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, money(v)]) });
   if (Object.keys(R.products).length) doc.autoTable({ head: [['Product', 'Qty', 'Revenue']], headStyles: head, columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
@@ -1383,9 +1795,9 @@ async function exportPdf(R) {
     body: sortV(R.services).map(([n, o]) => [n, o.q, money(o.v)]) });
   doc.autoTable({ head: [['Customer', 'Visits', 'Spent']], headStyles: head, columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
     body: sortV(R.cust).map(([, o]) => [o.name, o.n, money(o.v)]) });
-  doc.autoTable({ head: [['Date', 'Customer', 'Services', 'Products', 'Total', 'Payment']], headStyles: head, styles: { fontSize: 8 },
+  doc.autoTable({ head: [['Date', 'Customer', 'Services', 'Products', 'Total', 'Payment', 'Paid']], headStyles: head, styles: { fontSize: 8 },
     columnStyles: { 4: { halign: 'right' } },
-    body: R.rows.map((r) => [ymd(r.date) + (r.allDay ? '' : ' ' + hm(r.date)), r.customer, r.services, r.products, money(r.total), r.payment]) });
+    body: R.rows.map((r) => [ymd(r.date) + (r.allDay ? '' : ' ' + hm(r.date)), r.customer, r.services, r.products, money(r.total), r.payment, r.paid ? 'Yes' : 'No']) });
   await shareFile(doc.output('blob'), `S_Cal_Report_${fileStamp(R)}.pdf`);
 }
 async function exportXlsx(R) {
@@ -1395,11 +1807,11 @@ async function exportXlsx(R) {
   const summary = [['S_Cal – Income Report'], ['From', ymd(R.from)], ['To', ymd(R.to)], [],
     ['Total income (S$)', R.total], ['Services (S$)', R.svc], ['Product sales (S$)', R.prod], ['Appointments', R.appts],
     ['Customers', R.nCust], ['New customers', R.nNew], ['Returning customers', R.nCust - R.nNew],
-    ['Average per appointment (S$)', +(R.total / R.appts).toFixed(2)], ['Products sold (units)', R.units], [],
+    ['Average per appointment (S$)', +(R.total / R.appts).toFixed(2)], ['Products sold (units)', R.units], ['Unpaid (S$)', R.unpaid], [],
     ['Payment method', 'Amount (S$)'], ...Object.entries(R.pay).map(([k, v]) => [k, v])];
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(summary), 'Summary');
-  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Date', 'Time', 'Customer', 'Services', 'Services (S$)', 'Products', 'Products (S$)', 'Total (S$)', 'Payment'],
-    ...R.rows.map((r) => [ymd(r.date), r.allDay ? '' : hm(r.date), r.customer, r.services, r.svc, r.products, r.prod, r.total, r.payment])]), 'Appointments');
+  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Date', 'Time', 'Customer', 'Services', 'Services (S$)', 'Products', 'Products (S$)', 'Total (S$)', 'Payment', 'Paid'],
+    ...R.rows.map((r) => [ymd(r.date), r.allDay ? '' : hm(r.date), r.customer, r.services, r.svc, r.products, r.prod, r.total, r.payment, r.paid ? 'Yes' : 'No'])]), 'Appointments');
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Product', 'Qty', 'Revenue (S$)'], ...sortV(R.products).map(([n, o]) => [n, o.q, o.v])]), 'Products');
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Service', 'Count', 'Revenue (S$)'], ...sortV(R.services).map(([n, o]) => [n, o.q, o.v])]), 'Services');
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Customer', 'Visits', 'Spent (S$)'], ...sortV(R.cust).map(([, o]) => [o.name, o.n, o.v])]), 'Customers');
@@ -1409,47 +1821,159 @@ async function exportXlsx(R) {
 
 
 /* ---------- Settings view ---------- */
+let diagTaps = 0, diagShown = false;
 function renderSettings() {
   setNav('', '');
   const writable = cals.filter((c) => c.writable);
-  const itemRows = (key) => S[key].length ? S[key].map((p, i) => `<div class="row"><span>${esc(p.name)}${p.lastPrice != null ? `<span class="sub">Last price ${money(p.lastPrice)}</span>` : ''}</span>
-    <button class="minus" data-del="${key}" data-i="${i}" aria-label="Remove">−</button></div>`).join('') : '<div class="row muted small">None yet. Added automatically when you save appointments.</div>';
-  $('#view').innerHTML = `<div class="page"><div class="large-title">Settings</div>
-    <div class="group-label">ACCOUNT</div>
-    <div class="group"><div class="row"><span>Google account</span><span class="val muted small">${esc(store.get('email', ''))}</span></div>
-      <button class="row center red" id="s-out">Sign Out</button></div>
-
-    <div class="group-label">SHOW CALENDARS</div>
-    <div class="group">${cals.map((c) => `<label class="row"><span><i class="cdot" style="background:${esc(c.id === workCalId() ? CLIENT_COLOR : c.color)}"></i>${esc(c.name)}</span>
-      <span class="switch"><input type="checkbox" data-cal="${esc(c.id)}" ${visibleCalIds().includes(c.id) ? 'checked' : ''} ${c.id === workCalId() ? 'disabled' : ''}><i></i></span></label>`).join('') || '<div class="row muted">No calendars found</div>'}</div>
-
-    <div class="group-label">DEFAULTS</div>
+  const d = displayPrefs();
+  const nSvc = S.services.filter((x) => x.name).length, nProd = S.products.filter((x) => x.name).length;
+  $('#view').innerHTML = `<div class="page"><h1 class="large-title">Settings</h1>
+    <h2 class="group-label">TEXT AND COLOURS</h2>
     <div class="group">
-      <div class="row"><span>Client appointments go to</span><select class="row-select" id="s-work">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === workCalId() ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
-      <div class="row"><span>Default alert</span><select class="row-select" id="s-rem">${REMINDERS.map(([v, l]) => `<option value="${v}"${S.reminder === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="row col"><span id="ts-l">Text size</span>
+        <div class="ts-pick" role="radiogroup" aria-labelledby="ts-l">${TEXT_SIZES.map(([k, l, px]) =>
+          `<button role="radio" aria-checked="${d.textSize === k}" class="${d.textSize === k ? 'on' : ''}" data-ts="${k}"><span style="font-size:${px * 1.1}px" aria-hidden="true">Aa</span>${l}</button>`).join('')}</div></div>
+      <label class="row"><span>High contrast<span class="sub">Black text on white, thick borders</span></span>
+        <span class="switch"><input type="checkbox" id="s-hc" ${d.contrast ? 'checked' : ''}><i></i></span></label>
+    </div>
+    <div class="foot-note">Saved on this phone and in your Google account.</div>
+
+    <h2 class="group-label">SERVICES AND PRODUCTS</h2>
+    <div class="group">
+      <button class="row" id="s-presets"><span>Services &amp; prices<span class="sub">${plural(nSvc, 'service')} · ${plural(nProd, 'product')}</span></span>${IC.chev.replace('class="chev"', 'class="chev fwd"')}</button>
     </div>
 
-    <div class="group-label">SAVED SERVICES</div>
-    <div class="group">${itemRows('services')}<div class="row"><input class="inline-in" id="s-svc" placeholder="Add a service"><button class="nav-txt" id="s-svc-add">Add</button></div></div>
-    <div class="group-label">SAVED PRODUCTS</div>
-    <div class="group">${itemRows('products')}<div class="row"><input class="inline-in" id="s-prod" placeholder="Add a product"><button class="nav-txt" id="s-prod-add">Add</button></div></div>
+    <h2 class="group-label">CUSTOMERS</h2>
+    <div class="group">
+      <button class="row" id="s-export-cust"><span>Export customer list (Excel)<span class="sub">Name, phone, notes, visits, total spent</span></span>${IC.chev.replace('class="chev"', 'class="chev fwd"')}</button>
+      <button class="row" id="s-rebuild"><span>Rebuild customer list from calendar</span></button>
+    </div>
 
-    <div class="group"><button class="row center red-text" id="s-rebuild">Rebuild Customer List from Calendar</button></div>
-    <div class="foot-note">S_Cal keeps everything in your own Google account: appointments in Google Calendar, saved lists in a hidden Google Drive folder.</div></div>`;
+    <h2 class="group-label">SHOW CALENDARS</h2>
+    <div class="group">${cals.map((c) => `<label class="row"><span><i class="cdot" style="background:${esc(strong(c.id === workCalId() ? CLIENT_COLOR : c.color))}"></i>${esc(c.name)}</span>
+      <span class="switch"><input type="checkbox" data-cal="${esc(c.id)}" ${visibleCalIds().includes(c.id) ? 'checked' : ''} ${c.id === workCalId() ? 'disabled' : ''}><i></i></span></label>`).join('') || '<div class="row muted">No calendars found</div>'}</div>
+
+    <h2 class="group-label">DEFAULTS</h2>
+    <div class="group">
+      <div class="row"><label for="s-work">Client appointments go to</label><select class="row-select" id="s-work">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === workCalId() ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="row"><label for="s-rem">Default alert</label><select class="row-select" id="s-rem">${REMINDERS.map(([v, l]) => `<option value="${v}"${S.reminder === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
+    </div>
+
+    <h2 class="group-label">ACCOUNT</h2>
+    <div class="group"><div class="row"><span>Google account</span><span class="val muted small">${esc(store.get('email', ''))}</span></div>
+      <button class="row center red" id="s-out">Sign Out</button></div>
+    <div id="diag"></div>
+    <div class="foot-note">S_Cal keeps everything in your own Google account: appointments in Google Calendar, saved lists in a hidden Google Drive folder.</div>
+    <button class="foot-note version" id="s-ver">S_Cal version ${APP_VERSION}</button></div>`;
   $('#s-out').onclick = signOut;
+  $$('[data-ts]').forEach((b) => b.onclick = () => { setDisplay({ textSize: b.dataset.ts }); renderSettings(); toast('Text size: ' + b.textContent.replace('Aa', '')); });
+  $('#s-hc').onchange = (e) => { setDisplay({ contrast: e.target.checked }); renderSettings(); };
+  $('#s-presets').onclick = openPresets;
+  $('#s-export-cust').onclick = () => exportCustomers().catch(handleErr);
   $$('[data-cal]').forEach((cb) => cb.onchange = () => {
     const set = new Set(S.visibleCals || []); cb.checked ? set.add(cb.dataset.cal) : set.delete(cb.dataset.cal);
     S.visibleCals = [...set]; saveSettings(); invalidateCache();
   });
   $('#s-work').onchange = (e) => { S.workCal = e.target.value; saveSettings(); invalidateCache(); renderSettings(); };
   $('#s-rem').onchange = (e) => { S.reminder = Number(e.target.value); saveSettings(); toast('Saved'); };
-  $$('[data-del]').forEach((b) => b.onclick = () => { S[b.dataset.del].splice(+b.dataset.i, 1); saveSettings(); renderSettings(); });
-  const adder = (inp, key) => () => { const v = $(inp).value.trim(); if (!v) return; rememberItem(key, v, null); saveSettings(); renderSettings(); };
-  $('#s-svc-add').onclick = adder('#s-svc', 'services');
-  $('#s-prod-add').onclick = adder('#s-prod', 'products');
-  $('#s-svc').onkeydown = (e) => { if (e.key === 'Enter') adder('#s-svc', 'services')(); };
-  $('#s-prod').onkeydown = (e) => { if (e.key === 'Enter') adder('#s-prod', 'products')(); };
   $('#s-rebuild').onclick = () => rebuildCustomers().catch(handleErr);
+  // Hidden: tap the version line 5 times to show Diagnostics
+  $('#s-ver').onclick = () => { if (++diagTaps >= 5) { diagShown = true; drawDiag(); } };
+  if (diagShown) drawDiag();
+}
+function drawDiag() {
+  const box = $('#diag'); if (!box) return;
+  const recent = store.get('errRecent', []).slice(-8).reverse(), waiting = store.get('errq', []).length;
+  box.innerHTML = `<h2 class="group-label">DIAGNOSTICS</h2><div class="group">
+    ${recent.length ? recent.map((e) => `<div class="row col diag-row"><span class="small"><b>${esc(e.time.replace('T', ' ').slice(0, 16))}</b> · ${esc(e.view || '')} · v${esc(e.version)}</span><span class="small">${esc(e.message)}</span></div>`).join('')
+      : '<div class="row muted">No errors recorded on this phone</div>'}
+    <div class="row"><span class="small muted">${waiting ? waiting + ' waiting to upload' : 'All uploaded to errors.json in Drive'}</span></div>
+    <button class="row center red-text" id="diag-copy">Copy</button>
+  </div>`;
+  $('#diag-copy').onclick = async () => {
+    const txt = JSON.stringify({ app: 'S_Cal', version: APP_VERSION, ua: navigator.userAgent, errors: store.get('errRecent', []) }, null, 2);
+    try { await navigator.clipboard.writeText(txt); toast('Copied'); }
+    catch { const t = document.createElement('textarea'); t.value = txt; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); toast('Copied'); }
+  };
+}
+
+/* ---------- Services & prices (editable presets) ---------- */
+function openPresets() {
+  const el = pushSheet(`<div class="sheet-nav"><button class="nav-back" data-close>${IC.chev}<span>Settings</span></button><h1 class="sheet-title">Services &amp; prices</h1><span></span></div>
+    <div class="sheet-body" id="pr-body"></div>`);
+  el.classList.add('grouped');
+  // drop blank entries when leaving
+  $('[data-close]', el).onclick = () => { ['services', 'products'].forEach((k) => { S[k] = S[k].filter((x) => String(x.name || '').trim()); }); saveSettings(); popSheet(); if (tab === 'settings') renderSettings(); };
+  const draw = (focus) => {
+    const card = (key, x, i, n) => `<div class="preset" data-k="${key}" data-i="${i}">
+      <input class="pr-name" data-f="name" value="${esc(x.name)}" placeholder="${key === 'services' ? 'Service name' : 'Product name'}" aria-label="${key === 'services' ? 'Service' : 'Product'} ${i + 1} name" autocomplete="off">
+      <div class="pr-nums">
+        <label class="pr-f"><span>Price S$</span><input data-f="price" inputmode="decimal" value="${x.price != null ? esc(x.price) : ''}" placeholder="0.00"></label>
+        ${key === 'services' ? `<label class="pr-f"><span>Minutes</span><input data-f="duration" inputmode="numeric" value="${esc(x.duration || 60)}"></label>` : ''}
+      </div>
+      <div class="pr-btns">
+        <button class="pr-move" data-mv="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move ${esc(x.name || 'item')} up">▲ Up</button>
+        <button class="pr-move" data-mv="1" ${i === n - 1 ? 'disabled' : ''} aria-label="Move ${esc(x.name || 'item')} down">▼ Down</button>
+        <button class="pr-del" data-del aria-label="Delete ${esc(x.name || 'item')}">Delete</button>
+      </div></div>`;
+    const sec = (key, label, add) => `<h2 class="group-label">${label}</h2>
+      ${S[key].length ? S[key].map((x, i) => card(key, x, i, S[key].length)).join('') : `<div class="foot-note">None yet.</div>`}
+      <button class="btn-fill pr-add" data-add="${key}">+ ${add}</button>`;
+    $('#pr-body', el).innerHTML = `<div class="foot-note">These appear as quick buttons when you add an appointment. Picking one fills in the price and the end time.</div>
+      ${sec('services', 'SERVICES', 'Add service')}${sec('products', 'PRODUCTS', 'Add product')}`;
+    if (focus) { const f = $(focus, el); if (f) f.focus(); }
+  };
+  draw();
+  const body = $('#pr-body', el);
+  body.oninput = (e) => {
+    const c = e.target.closest('.preset'), f = e.target.dataset.f; if (!c || !f) return;
+    const x = S[c.dataset.k][+c.dataset.i];
+    if (f === 'name') x.name = e.target.value;
+    if (f === 'price') x.price = String(e.target.value).trim() === '' ? null : num(e.target.value);
+    if (f === 'duration') x.duration = Math.max(5, Math.min(600, Math.round(num(e.target.value)) || 60));
+    saveSettings();
+  };
+  body.onclick = (e) => {
+    const add = e.target.closest('[data-add]');
+    if (add) {
+      const k = add.dataset.add; S[k].push(k === 'services' ? { name: '', price: null, lastPrice: null, duration: 60 } : { name: '', price: null, lastPrice: null });
+      draw(`.preset[data-k=${k}][data-i="${S[k].length - 1}"] .pr-name`); return;
+    }
+    const c = e.target.closest('.preset'); if (!c) return;
+    const k = c.dataset.k, i = +c.dataset.i, list = S[k];
+    const mv = e.target.closest('[data-mv]');
+    if (mv) {
+      const j = i + Number(mv.dataset.mv); if (j < 0 || j >= list.length) return;
+      [list[i], list[j]] = [list[j], list[i]]; saveSettings();
+      draw(`.preset[data-k=${k}][data-i="${j}"] [data-mv="${mv.dataset.mv}"]:not([disabled]), .preset[data-k=${k}][data-i="${j}"] .pr-name`);
+      return;
+    }
+    if (e.target.closest('[data-del]')) {
+      const [gone] = list.splice(i, 1); saveSettings(); draw();
+      toast(`Deleted ${gone.name || 'item'}`, 6000, { label: 'Undo', fn: () => { list.splice(i, 0, gone); saveSettings(); draw(); } });
+    }
+  };
+}
+
+/* ---------- Customer list export (Excel) ---------- */
+async function exportCustomers() {
+  toast('Preparing Excel…');
+  const [evs] = await Promise.all([workEvents(), loadScript(LIBS.xlsx)]);
+  const by = {};
+  evs.forEach((e) => { const k = custKey(e.work.customer); if (k) (by[k] = by[k] || []).push(e); });
+  const keys = new Set([...Object.keys(S.customers).filter((k) => S.customers[k] && S.customers[k].name), ...Object.keys(by)]);
+  const rows = [...keys].map((k) => {
+    const c = S.customers[k] || {}, list = (by[k] || []).sort((a, b) => a.start - b.start), st = custStats(list);
+    const name = c.name || (list[0] && list[0].work.customer) || k;
+    return [name, c.phone || (list.find((e) => e.work.phone) || { work: {} }).work.phone || '', c.important || '', c.notes || '',
+      st.first ? ymd(st.first) : '', st.last ? ymd(st.last) : '', st.past.length, +st.total.toFixed(2), st.upcoming.length];
+  }).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  const X = window.XLSX, wb = X.utils.book_new();
+  const ws = X.utils.aoa_to_sheet([['Name', 'Phone', 'Important / allergies', 'Notes', 'First visit', 'Last visit', 'Visits', 'Total spent (S$)', 'Upcoming'], ...rows]);
+  ws['!cols'] = [{ wch: 24 }, { wch: 14 }, { wch: 28 }, { wch: 36 }, { wch: 12 }, { wch: 12 }, { wch: 8 }, { wch: 14 }, { wch: 10 }];
+  X.utils.book_append_sheet(wb, ws, 'Customers');
+  const buf = X.write(wb, { bookType: 'xlsx', type: 'array' });
+  await shareFile(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `S_Cal_Customers_${ymd(new Date())}.xlsx`);
 }
 async function rebuildCustomers() {
   toast('Scanning calendar…');
@@ -1472,6 +1996,7 @@ async function boot() {
     return showLogin(quiet ? '' : (ret.error === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed (' + ret.error + '). Please try again.'));
   }
   if (!tokenValid()) { if (store.get('email')) return reauth(); return showLogin(); }
+  applyDisplay();
   showApp();
   switchTab('calendar');   // draws straight away from what's saved on the phone, then refreshes
   try {
@@ -1480,15 +2005,22 @@ async function boot() {
       store.get('email') ? null : api('https://www.googleapis.com/oauth2/v3/userinfo').then((u) => store.set('email', u.email)),
       loadCalendars(), loadSettings()]);
     applyCalDefaults();
+    // Text size / contrast follow her Google account to a new phone
+    if (S.display && JSON.stringify(S.display) !== JSON.stringify(store.get('display', null))) {
+      store.set('display', S.display); applyDisplay(); if (!editor && !sheets.length) render();
+    }
+    setTimeout(flushErrors, 3000);
     // Only fetch events again if the settings changed what should be shown
     if (visKey() + '#' + workCalId() + '#' + S.reminder !== before) { invalidateCache(); if (!editor) render(); }
     await restoreDraft();
   } catch (e) { handleErr(e); }
 }
 document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { flushErrors(); return; }
   if (document.visibilityState !== 'visible' || $('#shell').hidden) return;
   if (!tokenValid(5 * 60000)) { if (!editor) reauth(); return; }
   $('#today-num').textContent = new Date().getDate();
   if (!editor && tab === 'calendar') { invalidateCache(); render(); }
 });
+applyDisplay();
 boot();
