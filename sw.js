@@ -1,5 +1,5 @@
 // When releasing: bump V here AND the ?v= numbers in index.html.
-const V = 9;
+const V = 10;
 const VERSION = 's-cal-v' + V;
 const SHELL = ['./', `./app.js?v=${V}`, `./styles.css?v=${V}`, `./config.js?v=${V}`,
   './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
@@ -53,4 +53,31 @@ self.addEventListener('fetch', (e) => {
   if (req.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('.html')) e.respondWith(networkFirst(req));
   else if (url.searchParams.has('v')) e.respondWith(cacheFirst(req));
   else e.respondWith(staleWhileRevalidate(req, e));
+});
+
+// Reminders sent by the S_Cal server (Web Push).
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data ? e.data.text() : '' }; }
+  // iOS: every push must show a notification, or Safari cancels the subscription.
+  e.waitUntil(self.registration.showNotification(d.title || 'S_Cal', {
+    body: d.body || '', tag: d.tag || undefined, data: { url: d.url || './' },
+    icon: 'icon-192.png', badge: 'icon-192.png'
+  }));
+});
+// Tapping a reminder opens that appointment (in the open app, or by starting it).
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL((e.notification.data && e.notification.data.url) || './', self.registration.scope).href;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const c of wins) {
+      if (c.url.startsWith(self.registration.scope)) {
+        try { await c.focus(); } catch { /* ignore */ }
+        c.postMessage({ type: 'open-url', url });
+        return;
+      }
+    }
+    await self.clients.openWindow(url);
+  })());
 });
