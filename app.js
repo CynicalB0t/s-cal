@@ -77,7 +77,7 @@ function handleErr(e) {
 }
 
 /* ---------- Quiet error log (Drive app folder: errors.json) ---------- */
-const APP_VERSION = 14;
+const APP_VERSION = 15;
 const ERR_MAX = 200;
 // Never keep sign-in tokens, e-mail addresses or long numbers (phones) in the log
 const scrub = (s) => String(s ?? '').slice(0, 1500)
@@ -1318,7 +1318,7 @@ function blankForm(opts = {}) {
     endTime: `${pad(Math.floor(endM / 60))}:${pad(endM % 60)}`,
     location: '', notes: '', reminder: S.reminder, calId: workCalId(),
     customer: opts.customer || '', phone: opts.phone || '',
-    services: opts.work ? [{ name: '', price: '' }] : [], products: [], payment: '', paid: false, color: '',
+    services: opts.work ? [{ name: '', price: '' }] : [], products: [], payment: '', paid: true, color: '',
     repeat: defaultRepeat(day), packageId: ''
   };
 }
