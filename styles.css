@@ -555,3 +555,16 @@ html.hc .cmp-row, html.hc .pk-row { border-top-color: #000; }
 .r-head { display: flex; flex-direction: column; gap: .5rem; margin: 0 .1rem .75rem; }
 .r-head .x-top { margin: 0; max-width: none; }
 #r-unpaid { margin-top: 1.25rem; }
+
+/* Reports: sales details + export at the very bottom */
+.sales .sale { padding: .7rem 0; border-top: 1px solid var(--sep-light); }
+.sales h3 + .sale { border-top: 0; padding-top: .2rem; }
+.sale-head { display: flex; justify-content: space-between; align-items: flex-start; gap: .6rem; margin-bottom: .25rem; }
+.sale-head .sub { display: block; font-size: .8rem; color: var(--muted); font-weight: 600; }
+.sale-line { display: flex; justify-content: space-between; gap: .6rem; font-size: .9rem; padding: .15rem 0 .15rem .75rem; border-left: 3px solid var(--sep-light); }
+.sale-line > span:last-child { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sale-kind { font-size: .7rem; font-weight: 800; text-transform: uppercase; letter-spacing: .03em; color: #fff; background: var(--pink); border-radius: .3rem; padding: 0 .3rem; vertical-align: .1em; }
+.sale-total { display: flex; justify-content: space-between; border-top: 2px solid #000; margin-top: .4rem; padding-top: .6rem; font-size: 1.05rem; font-weight: 800; }
+.r-export { padding: 0 .8rem 1.5rem; display: flex; flex-direction: column; gap: .6rem; }
+.r-export .x-bottom { margin: 0; max-width: none; }
+.r-export .x-pdf { display: block; width: 100%; }

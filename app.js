@@ -77,7 +77,7 @@ function handleErr(e) {
 }
 
 /* ---------- Quiet error log (Drive app folder: errors.json) ---------- */
-const APP_VERSION = 15;
+const APP_VERSION = 17;
 const ERR_MAX = 200;
 // Never keep sign-in tokens, e-mail addresses or long numbers (phones) in the log
 const scrub = (s) => String(s ?? '').slice(0, 1500)
@@ -536,11 +536,12 @@ function workSummary(w) {
   }
   if (w.packageId) { const pk = findPackage(w.packageId); L.push('Paid with package' + (pk ? ': ' + pk.pkg.name : '')); }
   if (w.payment) L.push('Payment: ' + w.payment);
-  L.push('Total: ' + money(t.total) + (w.paid ? ' (paid)' : ' (not paid yet)'));
+  L.push('Total: ' + money(t.total));
   return L.join('\n');
 }
 // Unpaid = a client appointment that has finished but is not marked as paid
-const isUnpaid = (ev, now = new Date()) => !!(ev.work && !ev.work.paid && ev.end <= now && workTotals(ev.work).total > 0);
+// All sales count as paid (the owner asked to drop unpaid tracking)
+const isUnpaid = () => false;
 const unpaidBadge = '<span class="badge-unpaid">Unpaid</span>';
 function invalidateCache() {
   monthCache.forEach((v, k) => staleMonths.set(k, v));
@@ -1181,9 +1182,6 @@ function openDetails(ev) {
       ${w.packageId ? `<div class="row"><span>Package</span><span class="val" id="d-pkg">${esc(pkgLine(w.packageId, ev.id))}</span></div>` : ''}
       <div class="row"><span>Payment</span><span class="val">${esc(w.payment || (w.packageId && !t.total ? 'Package' : 'Not recorded'))}</span></div>
       <div class="row"><b>Total</b><b class="val total">${money(t.total)}</b></div>
-      ${ev.writable ? `<label class="row paid-row${w.paid ? ' on' : ''}"><span><b>Paid</b><span class="sub">${w.paid ? 'Payment received' : 'Not paid yet: tap to mark as paid'}</span></span>
-        <span class="switch"><input type="checkbox" id="d-paid" ${w.paid ? 'checked' : ''}><i></i></span></label>`
-        : `<div class="row"><span>Paid</span><span class="val">${w.paid ? 'Yes' : 'No'}</span></div>`}
       </div>`;
   }
   const el = pushSheet(`
@@ -1373,6 +1371,13 @@ function drawEditor() {
   const sw = (id, on, label) => `<span class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}${label ? ` aria-label="${label}"` : ''}><i></i></span>`;
   const chips = (key) => S[key].some((x) => x.name) ? `<div class="chips" id="${key}-chips" role="group" aria-label="Saved ${key}"><span class="chips-l">Tap to add:</span>${S[key].map((x, i) => !x.name ? '' :
     `<button class="chip" data-i="${i}">${esc(x.name)}${x.price != null ? ` <b>${money(x.price)}</b>` : ''}${key === 'services' && x.duration ? ` <span>${x.duration} min</span>` : ''}</button>`).join('')}</div>` : '';
+  // Client appointments: date & time right after the customer, then the sales details; no Alert row (the default alert from Settings is used)
+  const datesHtml = `<div class="group">
+        <label class="row"><span>All-day</span>${sw('f-allday', f.allDay)}</label>
+        <div class="row"><span>Starts</span><span class="dt"><input type="date" id="f-sdate" value="${f.startDate}" aria-label="Start date"><input type="time" id="f-stime" value="${f.startTime}" aria-label="Start time" ${f.allDay ? 'hidden' : ''}></span></div>
+        <div class="row"><span>Ends</span><span class="dt"><input type="date" id="f-edate" value="${f.endDate}" aria-label="End date"><input type="time" id="f-etime" value="${f.endTime}" aria-label="End time" ${f.allDay ? 'hidden' : ''}></span></div>
+        <div id="rep-rows"></div>
+      </div>`;
   el.innerHTML = `
     <div class="sheet-nav"><button class="nav-txt" id="ed-cancel">Cancel</button><h1 class="sheet-title">${ev ? 'Edit Event' : (f.work ? 'New Appointment' : 'New Event')}</h1>
       <button class="nav-txt bold" id="ed-save">${ev ? 'Done' : 'Add'}</button></div>
@@ -1392,6 +1397,8 @@ function drawEditor() {
         </div>${dl('dl-cust', custList)}
         ${MIC_TIP}
         <div id="cust-imp"></div>
+        <h2 class="group-label">DATE AND TIME</h2>
+        ${f.work ? datesHtml : ''}
         <div id="pkg-box"></div>
         <h2 class="group-label">SERVICES</h2>
         <div class="group"><div id="svc-lines"></div><button class="row add-row" id="add-svc"><span class="pc" aria-hidden="true">+</span>add service</button></div>
@@ -1400,21 +1407,15 @@ function drawEditor() {
         <div class="group"><div id="prod-lines"></div><button class="row add-row" id="add-prod"><span class="pc" aria-hidden="true">+</span>add product</button></div>
         ${chips('products')}${dl('dl-prod', S.products)}
         <h2 class="group-label">PAYMENT</h2>
-        <div class="group"><div class="seg" id="pay" role="group" aria-label="Payment method">${PAY_METHODS.map((p) => `<button class="${f.payment === p ? 'on' : ''}" data-p="${p}" aria-pressed="${f.payment === p}">${p}</button>`).join('')}</div>
-          <label class="row paid-row${f.paid ? ' on' : ''}" id="paid-row"><span><b>Paid</b><span class="sub" id="paid-sub">${f.paid ? 'Payment received' : 'Not paid yet'}</span></span>${sw('f-paid', f.paid)}</label></div>
+        <div class="group"><div class="seg" id="pay" role="group" aria-label="Payment method">${PAY_METHODS.map((p) => `<button class="${f.payment === p ? 'on' : ''}" data-p="${p}" aria-pressed="${f.payment === p}">${p}</button>`).join('')}</div></div>
         <div class="group"><div class="row"><b>Total</b><b class="val total" id="total" aria-live="polite">S$0.00</b></div></div>
       </div>
 
-      <div class="group">
-        <label class="row"><span>All-day</span>${sw('f-allday', f.allDay)}</label>
-        <div class="row"><span>Starts</span><span class="dt"><input type="date" id="f-sdate" value="${f.startDate}" aria-label="Start date"><input type="time" id="f-stime" value="${f.startTime}" aria-label="Start time" ${f.allDay ? 'hidden' : ''}></span></div>
-        <div class="row"><span>Ends</span><span class="dt"><input type="date" id="f-edate" value="${f.endDate}" aria-label="End date"><input type="time" id="f-etime" value="${f.endTime}" aria-label="End time" ${f.allDay ? 'hidden' : ''}></span></div>
-        <div id="rep-rows"></div>
-      </div>
-      <div class="group">
-        ${!ev && !f.work && writable.length > 1 ? `<div class="row"><label for="f-cal">Calendar</label><select class="row-select" id="f-cal">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === f.calId ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>` : ''}
+      ${f.work ? '' : datesHtml}
+      ${f.work ? '' : `<div class="group">
+        ${!ev && writable.length > 1 ? `<div class="row"><label for="f-cal">Calendar</label><select class="row-select" id="f-cal">${writable.map((c) => `<option value="${esc(c.id)}"${c.id === f.calId ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>` : ''}
         <div class="row"><label for="f-rem">Alert</label><select class="row-select" id="f-rem">${remOpts}</select></div>
-      </div>
+      </div>`}
       <h2 class="group-label">COLOUR</h2>
       <div class="group"><div class="swatches" id="f-color" role="group" aria-label="Colour">
         <button class="sw def${!f.color ? ' on' : ''}" data-c="" style="--c:${esc(strong(f.work ? CLIENT_COLOR : calById(f.calId).color))}" aria-pressed="${!f.color}"><span>Default</span></button>
@@ -1466,7 +1467,7 @@ function drawEditor() {
   $('#f-allday', el).addEventListener('change', (e) => {
     f.allDay = e.target.checked; $('#f-stime', el).hidden = f.allDay; $('#f-etime', el).hidden = f.allDay; onFormChange();
   });
-  $('#f-paid', el).addEventListener('change', (e) => {
+  if ($('#f-paid', el)) $('#f-paid', el).addEventListener('change', (e) => {
     f.paid = e.target.checked; $('#paid-row', el).classList.toggle('on', f.paid);
     $('#paid-sub', el).textContent = f.paid ? 'Payment received' : 'Not paid yet'; onFormChange();
   });
@@ -1581,7 +1582,7 @@ function updateTotal() {
 function cleanWork(f) {
   const pk = f.packageId && findPackage(f.packageId) && custKey(findPackage(f.packageId).key) === custKey(f.customer) ? f.packageId : '';
   const w = {
-    customer: String(f.customer || '').trim(), phone: String(f.phone || '').trim(), payment: f.payment || '', paid: !!f.paid,
+    customer: String(f.customer || '').trim(), phone: String(f.phone || '').trim(), payment: f.payment || '', paid: true,
     // A session paid by a package: the service is listed at S$0 (the package was counted when it was sold)
     services: f.services.filter((s) => String(s.name).trim() || String(s.price ?? '').trim()).map((s) => ({ name: String(s.name).trim(), price: pk ? 0 : num(s.price) })),
     products: f.products.filter((p) => String(p.name).trim() || String(p.price ?? '').trim()).map((p) => ({ name: String(p.name).trim(), qty: p.qty === '' ? 1 : num(p.qty), price: num(p.price) }))
@@ -2217,7 +2218,7 @@ function renderReports() {
       <div class="row"><span>To</span><input class="row-date" type="date" id="r-to" value="${rep.to}"></div>
     </div>
     <div id="r-out"></div>
-    <div id="r-unpaid"></div></div>`;
+    <div id="r-export" class="r-export"></div></div>`;
   // The report shows straight away and updates by itself when the dates change
   $$('[data-p]', view).forEach((b) => b.onclick = () => {
     rep.preset = b.dataset.p; const [a, c] = presetRange(rep.preset); rep.from = ymd(a); rep.to = ymd(c); rep.data = null; renderReports();
@@ -2230,7 +2231,6 @@ function renderReports() {
   $('#r-to').onchange = (e) => { rep.to = e.target.value; changed(); };
   if (rep.data) drawReport(rep.data);
   else { rep.auto = false; runReport().catch(handleErr); }
-  drawUnpaid().catch(handleErr);
 }
 // Money still owed: finished client appointments not marked as paid (any date)
 async function drawUnpaid() {
@@ -2289,7 +2289,9 @@ function computeReport(all, start, end) {
     if (isUnpaid(e)) { R.unpaid += t.total; R.unpaidN++; }
     R.rows.push({ date: e.start, allDay: e.allDay, customer: w.customer, paid: w.paid, unpaid: isUnpaid(e), services: w.services.map((s) => s.name).filter(Boolean).join(', '),
       products: w.products.map((p) => `${p.name} ×${p.qty === '' || p.qty == null ? 1 : num(p.qty)}`).join(', '), svc: t.svc, prod: t.prod, total: t.total,
-      payment: w.payment || (w.packageId ? 'Package' : '') });
+      payment: w.payment || (w.packageId ? 'Package' : ''),
+      items: [...w.services.filter((s) => s.name || num(s.price)).map((s) => ({ kind: 'Service', name: s.name || 'Service', qty: 1, each: num(s.price), amt: num(s.price) })),
+        ...w.products.filter((p) => p.name || num(p.price)).map((p) => { const q = p.qty === '' || p.qty == null ? 1 : num(p.qty); return { kind: 'Product', name: p.name || 'Product', qty: q, each: num(p.price), amt: q * num(p.price) }; })] });
   });
   // Package sales count as income on the day they were bought
   R.pkgRows = packageSales(start, end);
@@ -2363,7 +2365,7 @@ function compareCard(R) {
     ${deltaHtml(R.cur[k], R.prev[k], fmt, pw)}${deltaHtml(R.cur[k], R.ly[k], fmt, 'last year')}</div>`;
   return `<div class="card cmp"><h3>Compared with before</h3>
     ${R.cmpSoFar ? `<div class="muted small cmp-note">So far: ${esc(fmtShort(R.from))} to ${esc(fmtShort(addDays(new Date(), 0)))}, against the same number of days.</div>` : ''}
-    ${row('Income', 'total', money)}${row('Appointments', 'appts', fmtN)}${row('Customers', 'nCust', fmtN)}</div>`;
+    ${row('Income', 'total', money)}${row('Appointments', 'appts', fmtN)}</div>`;
 }
 function chartSvg(R) {
   const W = 340, H = 190, pl = 6, pr = 6, pt = 20, pb = 26;
@@ -2387,7 +2389,7 @@ function bucketLabel(b, mode, short) {
 }
 function drawReport(R) {
   const out = $('#r-out'); if (!out) return;
-  if (!R.appts && !R.pkgN) { out.innerHTML = `<div class="empty">No client appointments between ${fmtShort(R.from)} and ${fmtShort(R.to)}.</div>`; return; }
+  if (!R.appts && !R.pkgN) { out.innerHTML = `<div class="empty">No client appointments between ${fmtShort(R.from)} and ${fmtShort(R.to)}.</div>`; const x = $('#r-export'); if (x) x.innerHTML = ''; return; }
   const busiest = R.dow.map((v, i) => [DAYS[i], R.dowCount[i], money(v)]).filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1]);
   const hours = R.hours.map((n, h) => [`${pad(h)}:00 – ${pad((h + 1) % 24)}:00`, n, money(R.hourV[h])]).filter((x) => x[1] > 0);
   const apptIncome = R.svc + R.prod;
@@ -2395,43 +2397,43 @@ function drawReport(R) {
   if (R.pkg) share.push(['Packages sold', R.pkg, pct(R.pkg, R.total) + '%']);
   const nAppt = (n) => plural(n, 'appt');
   out.innerHTML = `
-    <div class="r-head"><span class="muted small">${fmtDate(R.from)} – ${fmtDate(R.to)}</span>
-      <button class="btn-fill x-top" id="x-xlsx-top">⬇ Export to Excel</button></div>
+    <div class="r-head"><span class="muted small">${fmtDate(R.from)} – ${fmtDate(R.to)}</span></div>
     <div class="kpis">
       <div class="kpi hero"><div class="l">Total income</div><div class="v">${money(R.total)}</div></div>
       <div class="kpi"><div class="l">Services</div><div class="v">${money(R.svc)}</div></div>
       <div class="kpi"><div class="l">Product sales</div><div class="v">${money(R.prod)}</div></div>
       ${R.pkgN ? `<div class="kpi wide"><div class="l">Packages sold</div><div class="v">${R.pkgN} · ${money(R.pkg)}</div></div>` : ''}
       <div class="kpi"><div class="l">Appointments</div><div class="v">${R.appts}</div></div>
-      <div class="kpi"><div class="l">Customers</div><div class="v">${R.nCust}</div></div>
-      <div class="kpi"><div class="l">New customers</div><div class="v">${R.nNew}</div></div>
-      <div class="kpi"><div class="l">Returning customers</div><div class="v">${R.nCust - R.nNew}</div></div>
       <div class="kpi"><div class="l">Average per appointment</div><div class="v">${money(R.appts ? apptIncome / R.appts : 0)}</div></div>
       <div class="kpi"><div class="l">Average spend per customer</div><div class="v">${money(R.nCust ? R.total / R.nCust : 0)}</div></div>
       <div class="kpi"><div class="l">Products sold</div><div class="v">${+R.units.toFixed(2)}</div></div>
       <div class="kpi"><div class="l">Products share of income</div><div class="v">${pct(R.prod, R.total)}%</div></div>
       ${R.pkgUsed ? `<div class="kpi wide"><div class="l">Package sessions used</div><div class="v">${R.pkgUsed}</div></div>` : ''}
-      <div class="kpi wide${R.unpaid ? ' warn' : ''}"><div class="l">Unpaid</div><div class="v">${money(R.unpaid)}</div></div>
     </div>
-    ${compareCard(R)}
+    ${salesCard(R)}
     <div class="card chart"><h3>Income by ${R.mode}</h3>${chartSvg(R)}</div>
     ${R.trend ? `<div class="card"><h3>Income per month (last 12 months)</h3>${hbars(R.trend.map((t) => [MONTHS[t.d.getMonth()].slice(0, 3) + ' ' + t.d.getFullYear(), t.v]), money)}</div>` : ''}
     <div class="card"><h3>Where the income comes from</h3>${hbars(share, money)}</div>
-    ${Object.keys(R.services).length ? `<div class="card"><h3>Top services by income</h3>${hbars(sortV(R.services).slice(0, 8).map(([n, o]) => [n, o.v, '×' + o.q]), money)}</div>` : ''}
     ${Object.keys(R.products).length ? `<div class="card"><h3>Best-selling products</h3>${hbars(sortV(R.products).slice(0, 8).map(([n, o]) => [n, o.v, '×' + +o.q.toFixed(2)]), money)}</div>` : ''}
-    <div class="card"><h3>Payment methods</h3>${hbars(Object.entries(R.pay).sort((a, b) => b[1] - a[1]), money)}</div>
-    <div class="card"><h3>Top customers</h3>${hbars(sortV(R.cust).slice(0, 8).map(([, o]) => [o.name, o.v, o.n ? o.n + (o.n === 1 ? ' visit' : ' visits') : 'package']), money)}</div>
-    ${busiest.length ? `<div class="card"><h3>Busiest days of the week</h3>${hbars(busiest, nAppt)}</div>` : ''}
-    ${hours.length ? `<div class="card"><h3>Busiest hours</h3>${hbars(hours, nAppt)}</div>` : ''}
     ${R.pkgRows.length ? `<div class="card"><h3>Packages sold</h3>${R.pkgRows.map((p) => `<div class="cmp-top pk-row"><span>${esc(fmtShort(p.date))} · ${esc(p.customer)}<span class="muted small"> ${esc(p.name)}</span></span><b>${money(p.price)}</b></div>`).join('')}</div>` : ''}
-    <div class="card"><h3>Appointments</h3><div style="overflow-x:auto"><table class="t">
-      <tr><th>Date</th><th>Customer</th><th class="r">Total</th><th>Paid</th></tr>
-      ${R.rows.map((r) => `<tr><td>${fmtShort(r.date)}</td><td>${esc(r.customer)}<div class="muted small">${esc([r.services, r.products].filter(Boolean).join(' + '))}</div></td><td class="r">${money(r.total)}</td><td>${esc(r.payment)}${r.unpaid ? unpaidBadge : ''}</td></tr>`).join('')}
-    </table></div></div>
-    <div class="two"><button class="btn primary" id="x-xlsx">Export Excel</button><button class="btn" id="x-pdf">Export PDF</button></div>`;
+`;
+  $('#r-export').innerHTML = `<button class="btn-fill x-bottom" id="x-xlsx">⬇ Export to Excel</button><button class="btn x-pdf" id="x-pdf">Export PDF</button>`;
   $('#x-pdf').onclick = () => exportPdf(R).catch(handleErr);
   $('#x-xlsx').onclick = () => exportXlsx(R).catch(handleErr);
-  $('#x-xlsx-top').onclick = () => exportXlsx(R).catch(handleErr);
+}
+// Every sale in the period: one block per appointment (or package), with each service/product line
+function salesCard(R) {
+  const blocks = [];
+  R.rows.forEach((r) => blocks.push({ date: r.date, allDay: r.allDay, customer: r.customer, items: r.items || [], total: r.total, payment: r.payment, unpaid: r.unpaid }));
+  R.pkgRows.forEach((p) => blocks.push({ date: p.date, allDay: true, customer: p.customer, items: [{ kind: 'Package', name: p.name, qty: 1, each: p.price, amt: p.price }], total: p.price, payment: p.payment, unpaid: false }));
+  blocks.sort((a, b) => a.date - b.date);
+  if (!blocks.length) return '';
+  return `<div class="card sales"><h3>Sales details</h3>${blocks.map((b) => `<div class="sale">
+      <div class="sale-head"><span><b>${esc(b.customer || 'Customer')}</b><span class="sub">${esc(fmtShort(b.date))}${b.allDay ? '' : ' · ' + fmtTime(b.date)}${b.payment ? ' · ' + esc(b.payment) : ''}</span></span>
+        <b class="amount">${money(b.total)}</b></div>
+      ${b.items.map((it) => `<div class="sale-line"><span>${esc(it.name)}${it.qty !== 1 ? ` <span class="muted">× ${+it.qty.toFixed(2)} @ ${money(it.each)}</span>` : ''}${it.kind !== 'Service' ? ` <span class="sale-kind">${it.kind}</span>` : ''}</span><span>${money(it.amt)}</span></div>`).join('')}
+      ${b.unpaid ? unpaidBadge : ''}</div>`).join('')}
+    <div class="sale-total"><span>Total</span><b>${money(R.total)}</b></div></div>`;
 }
 
 /* ---------- Exports ---------- */
@@ -2516,31 +2518,31 @@ async function exportPdf(R) {
   T({ startY: 88, head: [['Summary', '']], theme: 'grid', columnStyles: { 1: { halign: 'right' } }, body: [
     ['Total income', money(R.total)], ['Services', money(R.svc)], ['Product sales', money(R.prod)],
     ...(R.pkgN ? [['Packages sold', `${R.pkgN} · ${money(R.pkg)}`]] : []),
-    ['Appointments', R.appts], ['Customers', R.nCust], ['New customers', R.nNew], ['Returning customers', R.nCust - R.nNew],
+    ['Appointments', R.appts],
     ['Average per appointment', money(R.appts ? (R.svc + R.prod) / R.appts : 0)], ['Average spend per customer', money(R.nCust ? R.total / R.nCust : 0)],
-    ['Products sold (units)', +R.units.toFixed(2)], ['Products share of income', pct(R.prod, R.total) + '%'], ['Unpaid', money(R.unpaid)]] });
-  if (R.prev) T({ head: [[R.cmpSoFar ? 'Compared (so far)' : 'Compared', 'This period', 'Before', 'Change', 'Last year', 'Change']],
+    ['Products sold (units)', +R.units.toFixed(2)], ['Products share of income', pct(R.prod, R.total) + '%']] });
+  if (false && R.prev) T({ head: [[R.cmpSoFar ? 'Compared (so far)' : 'Compared', 'This period', 'Before', 'Change', 'Last year', 'Change']],
     columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' } },
-    body: [['Income', 'total', money], ['Appointments', 'appts', String], ['Customers', 'nCust', String]].map(([l, k, f]) =>
+    body: [['Income', 'total', money], ['Appointments', 'appts', String]].map(([l, k, f]) =>
       [l, f(R.cur[k]), f(R.prev[k]), cmpText(R.cur[k], R.prev[k]), f(R.ly[k]), cmpText(R.cur[k], R.ly[k])]) });
-  T({ head: [['Payment method', 'Amount']], columnStyles: { 1: { halign: 'right' } },
+  if (false) T({ head: [['Payment method', 'Amount']], columnStyles: { 1: { halign: 'right' } },
     body: Object.entries(R.pay).sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, money(v)]) });
   if (R.trend) T({ head: [['Month', 'Income']], columnStyles: { 1: { halign: 'right' } }, body: R.trend.map((t) => [MONTHS[t.d.getMonth()] + ' ' + t.d.getFullYear(), money(t.v)]) });
-  if (Object.keys(R.services).length) T({ head: [['Service', 'Count', 'Revenue']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
+  if (false) T({ head: [['Service', 'Count', 'Revenue']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
     body: sortV(R.services).map(([n, o]) => [n, o.q, money(o.v)]) });
   if (Object.keys(R.products).length) T({ head: [['Product', 'Qty', 'Revenue']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
     body: sortV(R.products).map(([n, o]) => [n, +o.q.toFixed(2), money(o.v)]) });
   if (R.pkgRows.length) T({ head: [['Date', 'Customer', 'Package', 'Price']], columnStyles: { 3: { halign: 'right' } },
     body: R.pkgRows.map((p) => [ymd(p.date), p.customer, p.name, money(p.price)]) });
-  T({ head: [['Customer', 'Visits', 'Spent']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
+  if (false) T({ head: [['Customer', 'Visits', 'Spent']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } },
     body: sortV(R.cust).map(([, o]) => [o.name, o.n, money(o.v)]) });
   const busy = R.dowCount.map((n, i) => [DAYS[i], n, money(R.dow[i])]).filter((x) => x[1]);
-  if (busy.length) T({ head: [['Weekday', 'Appointments', 'Income']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } }, body: busy });
+  if (false) T({ head: [['Weekday', 'Appointments', 'Income']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } }, body: busy });
   const hrs = R.hours.map((n, h) => [`${pad(h)}:00`, n, money(R.hourV[h])]).filter((x) => x[1]);
-  if (hrs.length) T({ head: [['Hour', 'Appointments', 'Income']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } }, body: hrs });
-  T({ head: [['Date', 'Customer', 'Services', 'Products', 'Total', 'Payment', 'Paid']], styles: { fontSize: 8 },
+  if (false) T({ head: [['Hour', 'Appointments', 'Income']], columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' } }, body: hrs });
+  T({ head: [['Date', 'Customer', 'Services', 'Products', 'Total', 'Payment']], styles: { fontSize: 8 },
     columnStyles: { 4: { halign: 'right' } },
-    body: R.rows.map((r) => [ymd(r.date) + (r.allDay ? '' : ' ' + hm(r.date)), r.customer, r.services, r.products, money(r.total), r.payment, r.paid ? 'Yes' : 'No']) });
+    body: R.rows.map((r) => [ymd(r.date) + (r.allDay ? '' : ' ' + hm(r.date)), r.customer, r.services, r.products, money(r.total), r.payment]) });
   await shareFile(doc.output('blob'), `S_Cal_Report_${fileStamp(R)}.pdf`);
   if (fnt.missing) toast(fnt.failed ? 'Couldn’t load the font for Chinese names, so some names may not show in the PDF. Try again online, or use Export Excel.'
     : 'A few characters may not show in the PDF. Export Excel shows every name exactly.', 7000);
@@ -2551,18 +2553,18 @@ async function exportXlsx(R) {
   const X = window.XLSX, wb = X.utils.book_new();
   const summary = [['S_Cal – Income Report'], ['From', ymd(R.from)], ['To', ymd(R.to)], [],
     ['Total income (S$)', R.total], ['Services (S$)', R.svc], ['Product sales (S$)', R.prod], ['Packages sold', R.pkgN], ['Packages sold (S$)', R.pkg], ['Appointments', R.appts],
-    ['Customers', R.nCust], ['New customers', R.nNew], ['Returning customers', R.nCust - R.nNew],
     ['Average per appointment (S$)', +(R.appts ? (R.svc + R.prod) / R.appts : 0).toFixed(2)], ['Average spend per customer (S$)', +(R.nCust ? R.total / R.nCust : 0).toFixed(2)],
-    ['Products sold (units)', R.units], ['Products share of income (%)', pct(R.prod, R.total)], ['Unpaid (S$)', R.unpaid], [],
-    ...(R.prev ? [[R.cmpSoFar ? 'Compared (so far)' : 'Compared', 'This period', 'Period before', 'Same period last year'],
-      ['Income (S$)', R.cur.total, R.prev.total, R.ly.total], ['Appointments', R.cur.appts, R.prev.appts, R.ly.appts], ['Customers', R.cur.nCust, R.prev.nCust, R.ly.nCust], []] : []),
-    ['Payment method', 'Amount (S$)'], ...Object.entries(R.pay).map(([k, v]) => [k, v])];
+    ['Products sold (units)', R.units], ['Products share of income (%)', pct(R.prod, R.total)], [],
+  ];
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(summary), 'Summary');
-  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Date', 'Time', 'Customer', 'Services', 'Services (S$)', 'Products', 'Products (S$)', 'Total (S$)', 'Payment', 'Paid'],
-    ...R.rows.map((r) => [ymd(r.date), r.allDay ? '' : hm(r.date), r.customer, r.services, r.svc, r.products, r.prod, r.total, r.payment, r.paid ? 'Yes' : 'No'])]), 'Appointments');
+  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Date', 'Time', 'Customer', 'Services', 'Services (S$)', 'Products', 'Products (S$)', 'Total (S$)', 'Payment'],
+    ...R.rows.map((r) => [ymd(r.date), r.allDay ? '' : hm(r.date), r.customer, r.services, r.svc, r.products, r.prod, r.total, r.payment])]), 'Appointments');
+  const saleRows = [];
+  R.rows.forEach((r) => (r.items || []).forEach((it) => saleRows.push([ymd(r.date), r.allDay ? '' : hm(r.date), r.customer, it.kind, it.name, it.qty, it.each, it.amt, r.payment])));
+  R.pkgRows.forEach((p) => saleRows.push([ymd(p.date), '', p.customer, 'Package', p.name, 1, p.price, p.price, p.payment]));
+  saleRows.sort((x, y) => (x[0] + x[1]).localeCompare(y[0] + y[1]));
+  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Date', 'Time', 'Customer', 'Type', 'Item', 'Qty', 'Price each (S$)', 'Amount (S$)', 'Payment'], ...saleRows]), 'Sales details');
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Product', 'Qty', 'Revenue (S$)'], ...sortV(R.products).map(([n, o]) => [n, o.q, o.v])]), 'Products');
-  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Service', 'Count', 'Revenue (S$)'], ...sortV(R.services).map(([n, o]) => [n, o.q, o.v])]), 'Services');
-  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Customer', 'Visits', 'Spent (S$)'], ...sortV(R.cust).map(([, o]) => [o.name, o.n, o.v])]), 'Customers');
   X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Date', 'Customer', 'Package', 'Price (S$)', 'Payment'], ...R.pkgRows.map((p) => [ymd(p.date), p.customer, p.name, p.price, p.payment])]), 'Packages');
   if (R.trend) X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Month', 'Income (S$)'], ...R.trend.map((t) => [`${t.d.getFullYear()}-${pad(t.d.getMonth() + 1)}`, t.v])]), 'Monthly');
   const buf = X.write(wb, { bookType: 'xlsx', type: 'array' });
