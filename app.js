@@ -77,7 +77,7 @@ function handleErr(e) {
 }
 
 /* ---------- Quiet error log (Drive app folder: errors.json) ---------- */
-const APP_VERSION = 13;
+const APP_VERSION = 14;
 const ERR_MAX = 200;
 // Never keep sign-in tokens, e-mail addresses or long numbers (phones) in the log
 const scrub = (s) => String(s ?? '').slice(0, 1500)
@@ -1380,7 +1380,7 @@ function drawEditor() {
       ${ev && ev.recurring ? '<div class="rep-note" role="note">🔁 Repeating event. When you tap Done, you choose: this day only, or all of them.</div>' : ''}
       <div class="group">
         <input class="row-input" id="f-title" value="${esc(f.title)}" placeholder="${f.work ? 'Title (optional)' : 'Title'}" aria-label="Title" autocomplete="off">
-        <input class="row-input" id="f-loc" value="${esc(f.location)}" placeholder="Location" aria-label="Location" autocomplete="off">
+        <input class="row-input" id="f-loc" value="${esc(f.location)}" placeholder="Location (optional)" aria-label="Location, optional" autocomplete="off">
       </div>
       <div class="group"><label class="row"><span>Client appointment</span>${sw('f-work', f.work)}</label></div>
 

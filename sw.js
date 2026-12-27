@@ -1,5 +1,5 @@
 // When releasing: bump V here AND the ?v= numbers in index.html.
-const V = 13;
+const V = 14;
 const VERSION = 's-cal-v' + V;
 const SHELL = ['./', `./app.js?v=${V}`, `./styles.css?v=${V}`, `./config.js?v=${V}`,
   './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
