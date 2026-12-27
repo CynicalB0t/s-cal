@@ -550,3 +550,8 @@ html.hc .cmp-row, html.hc .pk-row { border-top-color: #000; }
 .wb-step { margin-top: 0.4rem; }
 .wb-unit { font-weight: 700; margin-left: 0.3rem; }
 .wb-btns { grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); }
+
+/* Reports: report shows straight away, Excel export at the top */
+.r-head { display: flex; flex-direction: column; gap: .5rem; margin: 0 .1rem .75rem; }
+.r-head .x-top { margin: 0; max-width: none; }
+#r-unpaid { margin-top: 1.25rem; }

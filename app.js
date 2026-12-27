@@ -77,7 +77,7 @@ function handleErr(e) {
 }
 
 /* ---------- Quiet error log (Drive app folder: errors.json) ---------- */
-const APP_VERSION = 12;
+const APP_VERSION = 13;
 const ERR_MAX = 200;
 // Never keep sign-in tokens, e-mail addresses or long numbers (phones) in the log
 const scrub = (s) => String(s ?? '').slice(0, 1500)
@@ -2211,23 +2211,25 @@ function renderReports() {
   const view = $('#view');
   const presets = [['thisMonth', 'This Month'], ['lastMonth', 'Last Month'], ['last30', '30 Days'], ['thisYear', 'This Year']];
   view.innerHTML = `<div class="page"><h1 class="large-title">Reports</h1>
-    <div id="r-unpaid"></div>
-    <div class="segmented">${presets.map(([k, l]) => `<button class="${rep.preset === k ? 'on' : ''}" data-p="${k}">${l}</button>`).join('')}</div>
+    <div class="segmented">${presets.map(([k, l]) => `<button class="${rep.preset === k ? 'on' : ''}" data-p="${k}" aria-pressed="${rep.preset === k}">${l}</button>`).join('')}</div>
     <div class="group">
       <div class="row"><span>From</span><input class="row-date" type="date" id="r-from" value="${rep.from}"></div>
       <div class="row"><span>To</span><input class="row-date" type="date" id="r-to" value="${rep.to}"></div>
     </div>
-    <button class="btn-fill" id="r-go">Generate Report</button>
-    <div id="r-out"></div></div>`;
+    <div id="r-out"></div>
+    <div id="r-unpaid"></div></div>`;
+  // The report shows straight away and updates by itself when the dates change
   $$('[data-p]', view).forEach((b) => b.onclick = () => {
     rep.preset = b.dataset.p; const [a, c] = presetRange(rep.preset); rep.from = ymd(a); rep.to = ymd(c); rep.data = null; renderReports();
   });
-  const clearPreset = () => { rep.preset = ''; rep.data = null; $$('[data-p]').forEach((b) => b.classList.remove('on')); };
-  $('#r-from').onchange = (e) => { rep.from = e.target.value; clearPreset(); };
-  $('#r-to').onchange = (e) => { rep.to = e.target.value; clearPreset(); };
-  $('#r-go').onclick = () => runReport().catch(handleErr);
+  const changed = () => {
+    rep.preset = ''; $$('[data-p]').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
+    if (rep.from && rep.to && rep.to >= rep.from) { rep.data = null; runReport().catch(handleErr); }
+  };
+  $('#r-from').onchange = (e) => { rep.from = e.target.value; changed(); };
+  $('#r-to').onchange = (e) => { rep.to = e.target.value; changed(); };
   if (rep.data) drawReport(rep.data);
-  else if (rep.auto) { rep.auto = false; runReport().catch(handleErr); }
+  else { rep.auto = false; runReport().catch(handleErr); }
   drawUnpaid().catch(handleErr);
 }
 // Money still owed: finished client appointments not marked as paid (any date)
@@ -2246,12 +2248,14 @@ async function drawUnpaid() {
 }
 async function runReport() {
   if (!rep.from || !rep.to || rep.to < rep.from) { toast('Please choose a valid date range'); return; }
-  $('#r-out').innerHTML = '<div class="spinner"></div>';
+  if (!$('#r-out .kpis')) $('#r-out').innerHTML = '<div class="spinner" role="status" aria-label="Loading report"></div>';
+  const want = rep.from + '|' + rep.to; rep.want = want;
   const start = parseYmd(rep.from), end = addDays(parseYmd(rep.to), 1);
   const all = (await workEvents(end)).filter((e) => e.start < end);
+  if (rep.want !== want) return;   // dates changed while loading; the newer run will draw
   rep.data = computeReport(all, start, end);
   addComparisons(rep.data, all, start, end);
-  if (tab === 'reports') drawReport(rep.data);
+  if (tab === 'reports' && $('#r-out')) drawReport(rep.data);
   preloadLibs();
 }
 // Packages bought in [start, end): income on the purchase date
@@ -2391,7 +2395,8 @@ function drawReport(R) {
   if (R.pkg) share.push(['Packages sold', R.pkg, pct(R.pkg, R.total) + '%']);
   const nAppt = (n) => plural(n, 'appt');
   out.innerHTML = `
-    <div class="muted small" style="margin:0 2px 8px">${fmtDate(R.from)} – ${fmtDate(R.to)}</div>
+    <div class="r-head"><span class="muted small">${fmtDate(R.from)} – ${fmtDate(R.to)}</span>
+      <button class="btn-fill x-top" id="x-xlsx-top">⬇ Export to Excel</button></div>
     <div class="kpis">
       <div class="kpi hero"><div class="l">Total income</div><div class="v">${money(R.total)}</div></div>
       <div class="kpi"><div class="l">Services</div><div class="v">${money(R.svc)}</div></div>
@@ -2423,9 +2428,10 @@ function drawReport(R) {
       <tr><th>Date</th><th>Customer</th><th class="r">Total</th><th>Paid</th></tr>
       ${R.rows.map((r) => `<tr><td>${fmtShort(r.date)}</td><td>${esc(r.customer)}<div class="muted small">${esc([r.services, r.products].filter(Boolean).join(' + '))}</div></td><td class="r">${money(r.total)}</td><td>${esc(r.payment)}${r.unpaid ? unpaidBadge : ''}</td></tr>`).join('')}
     </table></div></div>
-    <div class="two"><button class="btn primary" id="x-pdf">Export PDF</button><button class="btn primary" id="x-xlsx">Export Excel</button></div>`;
+    <div class="two"><button class="btn primary" id="x-xlsx">Export Excel</button><button class="btn" id="x-pdf">Export PDF</button></div>`;
   $('#x-pdf').onclick = () => exportPdf(R).catch(handleErr);
   $('#x-xlsx').onclick = () => exportXlsx(R).catch(handleErr);
+  $('#x-xlsx-top').onclick = () => exportXlsx(R).catch(handleErr);
 }
 
 /* ---------- Exports ---------- */
