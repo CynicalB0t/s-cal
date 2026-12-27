@@ -179,7 +179,7 @@ button.row { text-align: left; }
 
 /* Sheets */
 #sheets .sheet { position: fixed; inset: 0; z-index: 50; background: #fff; overflow-y: auto; -webkit-overflow-scrolling: touch;
-  transform: translateX(100%); transition: transform .3s cubic-bezier(.2,.8,.2,1); padding-bottom: calc(var(--safe-b) + 2rem); }
+  transform: translateX(100%); transition: transform .2s cubic-bezier(.2,.8,.2,1); padding-bottom: calc(var(--safe-b) + 2rem); }
 #sheets .sheet.modal { background: var(--gbg); transform: translateY(100%); }
 #sheets .sheet.grouped { background: var(--gbg); }
 #sheets .sheet.open { transform: none; }
@@ -568,3 +568,54 @@ html.hc .cmp-row, html.hc .pk-row { border-top-color: #000; }
 .r-export { padding: 0 .8rem 1.5rem; display: flex; flex-direction: column; gap: .6rem; }
 .r-export .x-bottom { margin: 0; max-width: none; }
 .r-export .x-pdf { display: block; width: 100%; }
+
+/* ===== v18: months/years scroll up and down (iPhone Calendar style) ===== */
+.list-sticky { position: sticky; top: calc(var(--nav-h) + var(--safe-t)); background: #fff; z-index: 5; }
+.mlist { overflow-anchor: none; }
+.mname { font-size: 1.5rem; font-weight: 800; padding: 0.9rem 0.8rem 0.35rem; }
+.mname .myr { font-size: 1rem; font-weight: 700; color: var(--muted); }
+.mload { padding: 0.2rem 0.8rem 0.7rem; font-size: 0.9rem; font-weight: 600; }
+.retry-m { color: var(--red); font-weight: 800; text-decoration: underline; padding: 0.4rem 0.2rem; }
+.msec .next-card { margin-top: 0.6rem; }
+.day-title-row { display: flex; align-items: center; gap: 0.3rem; padding: 0 0.3rem 0.3rem; }
+.day-title-row .day-title { flex: 1; min-width: 0; padding-bottom: 0.2rem; }
+.day-step { width: 2.75rem; height: 2.75rem; flex-shrink: 0; display: flex; align-items: center; justify-content: center; border-radius: 50%; background: var(--gbg); color: var(--red); }
+.day-step .chev, .day-step .chev.fwd { width: 0.85rem; height: 1.35rem; stroke-width: 3.2; margin: 0; color: inherit; }
+html.hc .day-step { border: 2px solid #000; background: #fff; }
+.yhead { font-size: 2.1rem; font-weight: 800; padding: 1.2rem 0.8rem 0; border-top: 2px solid var(--sep); margin-top: 0.4rem; }
+#nav-mon { font-size: 1.05rem; font-weight: 800; white-space: nowrap; }
+/* What was sold + amount made, in green (AA on white and on the tinted event backgrounds) */
+:root { --sold: #0f5c26; }
+.sold, .made { color: var(--sold) !important; font-weight: 700; }
+.made { font-weight: 800; }
+.sold-row { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
+.sold-row .sold { flex: 1; min-width: 0; font-size: 0.85rem; }
+.sold-row .made { flex-shrink: 0; font-size: 0.95rem; }
+.tev .sold { font-size: 0.75rem; }
+.tev .made { font-size: 0.8rem; }
+.nc-sold { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.6rem; font-size: 1rem; }
+html.hc { --sold: #0f5c26; }
+/* Singapore public holidays */
+.mday { height: auto; min-height: 4.4rem; padding-bottom: 0.2rem; min-width: 0; }
+.mday.hol .n { color: var(--red); font-weight: 800; }
+.mday.hol.today .n { color: #fff; }
+.hol-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.6rem; line-height: 1.25; font-weight: 800; color: var(--red); letter-spacing: -.2px; padding: 0 1px; }
+.wday.hol:not(.sel) .n { color: var(--red); font-weight: 800; }
+.hol-banner { display: flex; flex-wrap: wrap; gap: 0.2rem 0.5rem; align-items: baseline; margin: 0.4rem 0.4rem 0; padding: 0.5rem 0.7rem; border-radius: 10px; background: #fdecee; border-left: 7px solid var(--red); font-size: 1rem; }
+.hol-banner b { color: var(--red); font-weight: 800; }
+.hol-banner span { font-weight: 700; color: #000; }
+.shol { padding: 0.5rem 0.6rem; border-radius: 10px; background: #fdecee; border-left: 7px solid var(--red); font-weight: 700; font-size: 0.95rem; color: #000; }
+.shol b { color: var(--red); font-weight: 800; }
+html.hc .hol-banner, html.hc .shol { background: #fff; border: 2px solid #000; border-left: 10px solid var(--red); }
+
+/* Snappy taps: no double-tap-zoom delay, instant pressed look */
+html { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+button, a, label, input, select, textarea { touch-action: manipulation; }
+button:active:not(:disabled), a:active, label.row:active { opacity: 0.55; transition: none; }
+.mday:active, .wday:active, .lrow:active, .scard:active, .tev:active, .adev:active, button.row:active, a.row:active { opacity: 1; background-color: rgba(0, 0, 0, .1); }
+.scard .sold-row { flex-wrap: wrap; }
+.scard .sold { white-space: normal; overflow: visible; }
+/* Reminders list */
+.rem-row { justify-content: space-between; gap: 0.6rem; min-height: 3.2rem; font-weight: 700; }
+.rem-row .sub { font-weight: 500; }
+.menu { max-height: 100%; overflow-y: auto; overscroll-behavior: contain; padding-top: calc(var(--safe-t) + 0.6rem); }

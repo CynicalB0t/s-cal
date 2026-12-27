@@ -61,6 +61,14 @@ The app will be live at `https://cynicalb0t.github.io/s-cal/` in about a minute.
 - **Photos**: open a customer, then under **Photos** tap **📷 Add photo**. She can take a photo or choose several from her library, and pick **Before**, **After** or her own label, and a date. An appointment's page also has **Add photo**, which tags the photo to that customer and visit. The customer page shows all of that customer's photos; tap one to see it full screen, swipe or tap ◀ ▶, or **Delete** (with Undo). The Customers list shows 📷 and the number of photos. Photos are made smaller (max 1600 px) and saved only in her own Google Drive, in a folder called **S_Cal Photos**. They are never in this repository or on any server. The first time, Google asks her to allow S_Cal to save files in Drive.
 - **Reminders on this iPhone** (once the server is on): go to **Settings → Reminders on this iPhone**, then tap **Turn on reminders** and **Allow**. There she can also send a test notification, turn on a morning summary at a time she picks, and choose which calendars to be reminded about. Each reminder uses the event's **Alert** time. Tapping a notification opens that appointment. This needs S_Cal opened from the Home Screen icon, on iOS 16.4 or newer.
 
+## Using the app (version 18)
+- **One endless calendar**: months are stacked and she scrolls up and down, across years without limit (a big year heading shows before each January). The month and year at the top of the screen show in the title bar. There are no sideways swipes and no separate year page. **Today** scrolls back to this month.
+- **One tap opens a day**. In the day view, the big **‹ ›** buttons beside the date go to the previous or next day (or tap a day in the week strip). Scrolling the hours never changes the day.
+- **What was sold, in green**: the day view, the list view and the Next appointment card show the services and products (for example "Hydrating facial · Vitamin C serum ×2") and the amount made, in dark green.
+- **Singapore public holidays** show in the calendar: the name in the day square (red date), a banner in the day view and a row in the list view. They don't count as events. S_Cal adds Google's "Holidays in Singapore" calendar to her account once. Turn them off in **Settings → Show calendars → Singapore public holidays**.
+- **Reminders**: new appointments and events start with two reminders, **1 day before** and **1 hour before**. In the editor (under the date and time) she can remove them with **−** or tap **+ Add reminder** (up to 5). Change the starting reminders in **Settings → Default reminders**. Older events keep their own reminders; one that uses Google's default shows **Google default**, with a button to switch to 1 day + 1 hour.
+- **Removed in version 18**: the Customers page (customer list and pages, "Haven't visited lately", customer Excel export, rebuild list, delete customer), Important / allergies, packages and photos. Typing a customer's name when booking still suggests past customers and fills in their phone. Old appointments paid with a package still show their services. S_Cal no longer asks for Google Drive file access (only Calendar and its own hidden app folder).
+
 ## Switching on the S_Cal server (Cloudflare Worker)
 The Worker in `worker/` is already deployed at `https://s-cal-api.s-cal-app.workers.dev` (setup in `worker/SETUP.md`). The app only uses it when `apiBase` is set in `config.js`:
 
@@ -71,7 +79,7 @@ window.APP_CONFIG = {
 };
 ```
 
-- **With `apiBase` empty**, everything works as before: hourly Google tokens renewed by a quick redirect, and no S_Cal reminders. Settings shows "Coming soon" for reminders. Photos work once she allows Drive files.
+- **With `apiBase` empty**, everything works as before: hourly Google tokens renewed by a quick redirect, and no S_Cal reminders. Settings shows "Coming soon" for reminders.
 - **With `apiBase` set**, sign-in uses Google's authorization-code flow with PKCE, and the Worker keeps the long-lived refresh token. She stays signed in with no redirects, and push reminders become available.
 - **Switching over**: anyone already signed in sees the sign-in screen **once**, with the message "S_Cal has been updated…". After that they stay signed in. Anything she was typing in the editor is kept and comes back after signing in.
 - **Before switching**: check that `<apiBase>/health` shows `{"ok":true}`, and that `GOOGLE_CLIENT_SECRET` is set in the Worker. Bump the version (below) when changing `config.js`, so phones load the new setting.
